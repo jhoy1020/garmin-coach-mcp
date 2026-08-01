@@ -1,113 +1,128 @@
-# How to run & use your Garmin Coach — on your PC
+# Local setup
 
-A friendly, no-jargon walkthrough. **Total setup time: ~2 minutes, done once.**
+Run the server on your own machine, where Claude Code launches it as a subprocess.
+Nothing listens on a socket, so nothing needs authenticating.
 
-> This is the **local** setup: Claude Code on your PC. To reach the same server from
-> your phone with the PC switched off, see [remote-setup.md](remote-setup.md). Local
-> mode is the default, so nothing below changes when you add the hosted deployment.
+About two minutes, most of it the Garmin login.
 
----
+## Prerequisites
 
-## The one thing to understand first
+- **Python 3.10+** — check with `python --version`. If that opens the Microsoft Store,
+  install from [python.org](https://www.python.org/downloads/) and check again.
+- **Git**
+- **A Garmin Connect account** with some activity data
+- **Claude Code** — optional; the setup script prints manual instructions for other MCP
+  clients
 
-You **don't** start this server yourself and leave it running. It's an *MCP server* —
-Claude Code launches it automatically in the background whenever you ask a Garmin
-question, and shuts it down when done. It's already registered and connected.
+## Setup
 
-So there's really only **one** manual step you ever do: **log in to Garmin once.**
-
+```powershell
+git clone https://github.com/jhoy1020/garmin-coach-mcp.git
+cd garmin-coach-mcp
+.\scripts\setup.ps1
 ```
-┌─────────────┐   asks about Garmin   ┌──────────────────┐   reads   ┌─────────┐
-│ Claude Code │ ────────────────────▶ │ garmin-coach     │ ────────▶ │ Garmin  │
-│  (you type) │ ◀──────────────────── │ (auto-launched)  │ ◀──────── │ Connect │
-└─────────────┘      answer           └──────────────────┘   token   └─────────┘
+
+```bash
+git clone https://github.com/jhoy1020/garmin-coach-mcp.git
+cd garmin-coach-mcp
+./scripts/setup.sh
 ```
 
----
+Both are shims that locate a Python and run `scripts/setup_local.py`. There is nothing
+to edit and no path to fill in — every path is derived from wherever you cloned it.
 
-## Step 1 — Log in to Garmin (one time)
+### What it does
 
-In this Claude Code prompt, type the following and press Enter (the leading `!` runs it
-as a command so your password goes straight to Garmin, not through the chat):
+| Step | Detail |
+|---|---|
+| Checks Python | 3.10+ required |
+| Creates `.venv` | reuses an existing one |
+| Installs the package | `pip install -e .`; `--dev` also installs pytest |
+| **Garmin login** | interactive — see below |
+| Registers with Claude Code | using this checkout's own interpreter path |
+| Enables the commit scanner | so credentials can't reach a commit |
+
+Each step detects before acting, so re-running prints `SKIP` rather than redoing work.
+
+### The Garmin login
+
+You will be asked for:
+
+1. your **Garmin email**
+2. your **Garmin password** — hidden as you type
+3. an **MFA code**, if your Garmin account has two-factor enabled
+
+This runs as a separate process with your terminal attached, so the password goes
+straight to Garmin. **It never passes through the setup script, and it must never be
+typed into a chat.** Working through Claude Code, run it yourself with a leading `!`:
 
 ```
 !python scripts/setup_local.py
 ```
 
-You'll be asked for:
-1. **Garmin email**
-2. **Garmin password** (hidden as you type)
-3. **MFA / 2FA code** — only if your Garmin account has two-factor turned on
+On success the token is cached in `~/.garminconnect`. You will not need to do it again
+until Garmin expires it, which happens every few weeks.
 
-On success you'll see `[OK] Logged in as <your name>.` A login token is now saved at
-`~/.garminconnect` in your home directory. You won't need to do this again unless it expires
-(then just re-run the same command).
-
----
-
-## Step 2 — Reload so Claude sees the connection
-
-If Claude Code was already open, reload it (close and reopen, or run `/mcp` and let it
-reconnect). You can confirm it's live any time with:
+## Verify
 
 ```
-!claude mcp list
+python scripts/doctor.py
 ```
 
-Look for: `garmin-coach: ... ✔ Connected`.
+Eight checks. The one that matters is `garmin connection` — it actually calls Garmin and
+reports your account name, which is the only real proof the token works.
 
----
+```
+  PASS  python             3.12
+  PASS  venv               <repo>/.venv/bin/python
+  PASS  package            0.2.0
+  PASS  login command      <repo>/.venv/bin/garmin-coach-login
+  PASS  garmin token       ~/.garminconnect (updated 0d ago)
+  PASS  garmin connection  connected as <your name>
+  PASS  mcp registration   points at this checkout
+  PASS  commit scanner     enabled
+```
 
-## Step 3 — Just ask
+Then **restart Claude Code** so it picks up the registration.
 
-Now talk to Claude normally. It will call the right tool for you. Examples:
+## Use it
 
-**Look at your data**
+Just ask — Claude picks the tool. Things that work well:
+
+**Your data**
 - "Show my last 5 Garmin activities."
 - "How was my sleep and recovery last night?"
 - "Chart my resting heart rate over the last 8 weeks."
 
-**Strength & progressive overload**
+**Strength progression**
 - "What were my bench press weights this month — am I progressing?"
 - "What weight should I do next for squats?"
 
-**Create a workout on your watch** (optional)
-- "Make a push-day strength workout: 3×10 bench at 60kg, 3×8 overhead press at 35kg,
-  and schedule it for tomorrow."
-- Then check the **Garmin Connect app** to see it. Not right? Say "delete that workout."
+**Write a workout to your watch**
+- "Make a push-day workout: 3×10 bench at 60kg, 3×8 overhead press at 35kg, and schedule
+  it for tomorrow."
+- Then check the **Garmin Connect app**. Not right? Say "delete that workout."
 
----
+Type `/mcp` in a session to list the tools. `garmin_status` is a good first call — it
+confirms the connection and shows whose account is attached.
 
 ## Quick reference
 
-| I want to… | Do this |
-|------------|---------|
-| Log in / fix an expired login | `!python scripts/setup_local.py` |
-| Check it's connected | `!claude mcp list` |
-| Use it | Just ask Claude a Garmin question |
-| See available tools in a session | type `/mcp` |
+| I want to… | Command |
+|---|---|
+| Set up, or repair anything | `python scripts/setup_local.py` |
+| Log in again after expiry | `python scripts/setup_local.py --force-login` |
+| Re-register after moving the folder | `python scripts/setup_local.py --force` |
+| Find out what's wrong | `python scripts/doctor.py` |
+| Install test dependencies | `python scripts/setup_local.py --dev` |
+| Run the tests | `python -m pytest` |
 
----
+## Not working?
 
-## Troubleshooting
+[troubleshooting.md](troubleshooting.md) is organised by what you actually see.
+`doctor.py` also prints a `->` fix line under every failure it reports.
 
-- **"garmin_not_authenticated"** → your token is missing or expired. Re-run the login
-  command in Step 1.
-- **`garmin-coach` not in `claude mcp list`** → re-add it:
-  ```
-  !python scripts/setup_local.py --force
-  ```
-- **Strength tools return nothing** → the workout must be logged as a *Strength*
-  activity **with weights** on your watch for the data to exist.
-- **A created workout looks wrong** → ask Claude to "list my workouts" then "delete
-  workout &lt;id&gt;". Workout creation uses Garmin's unofficial format, so treat it as
-  best-effort.
+## Want it on your phone?
 
----
-
-## Good to know
-
-- **Privacy:** everything runs on your PC. Only a refreshable token is stored locally —
-  never your password.
-- **Unofficial API:** this uses `python-garminconnect`, which isn't sanctioned by
-  Garmin. It works well but could break if Garmin changes their backend.
+That needs a hosted deployment: [remote-setup.md](remote-setup.md). Roughly $5/month and
+about twenty minutes.

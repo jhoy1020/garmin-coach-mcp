@@ -2,50 +2,54 @@
 
 An MCP server that lets Claude read and answer questions about your
 [Garmin Connect](https://connect.garmin.com) data — recent activities, per-set strength
-history, sleep and recovery, and simple trends — and optionally build workouts back
-onto your watch.
+history, sleep and recovery, and simple trends — and optionally build workouts back onto
+your watch.
 
-It runs two ways from the same code:
+Same code, two ways to run it:
 
-| Mode | Transport | Where | Use it for |
+| Mode | Where | Use it for | Setup |
 |---|---|---|---|
-| **Local** | stdio | Your PC, launched on demand by Claude Code | Day-to-day work at your desk |
-| **Hosted** | streamable HTTP | Azure Container Apps | Asking from your phone, PC switched off |
+| **Local** | Your PC, launched by Claude Code | Day-to-day at your desk | ~2 min, free |
+| **Hosted** | Azure Container Apps | Asking from your phone, PC off | ~20 min, ~$5/mo |
 
-Local mode is the default. Nothing listens on a socket and no secret is involved —
-the server is a subprocess Claude Code owns. Hosted mode is opt-in via
-`GARMIN_COACH_TRANSPORT=http` and refuses to start without a shared secret.
+Local is the default: nothing listens on a socket, so nothing needs authenticating.
+Hosted is opt-in and sits behind Microsoft Entra sign-in.
 
-> **Note:** This uses `python-garminconnect`, which talks to Garmin's *unofficial* API.
-> It works well for personal use but isn't sanctioned by Garmin and can break if Garmin
-> changes their backend.
+> **Garmin's API is unofficial.** This uses `python-garminconnect`, which is not
+> sanctioned by Garmin and can break when they change their backend. Fine for personal
+> use; don't build anything load-bearing on it.
 
-## Layout
+## Quick start
 
-```
-├── src/garmin_coach_mcp/     the server
-│   ├── server.py             tool definitions + transport selection
-│   ├── config.py             environment-driven settings
-│   ├── http_app.py           hosted transport + shared-secret gate
-│   ├── garmin_client.py      cached, token-authenticated Garmin client
-│   ├── analysis.py           strength-history and trend computations
-│   ├── strength_workout.py   Garmin workout payload builder
-│   └── login.py              one-time interactive Garmin login
-├── infra/                    Bicep for the hosted deployment
-├── tests/                    secret-gate and config tests
-├── docs/
-│   ├── local-setup.md        run it on your PC
-│   ├── remote-setup.md       deploy it to Azure with Microsoft sign-in
-│   └── architecture.md       design decisions and what was learned deploying it
-├── scripts/check_secrets.py  pre-commit credential scanner
-└── .env.example              every setting, documented
+**Local**
+
+```bash
+git clone https://github.com/jhoy1020/garmin-coach-mcp.git
+cd garmin-coach-mcp
+./scripts/setup.sh          # or .\scripts\setup.ps1 on Windows
 ```
 
-> **Your own data stays out of the repo.** `.gitignore` excludes `.azure/` (which
-> holds live secrets), the Garmin token, and `docs/body-composition/` + `training/`
-> if you keep personal records alongside the code. Run
-> `python scripts/check_secrets.py` before publishing, or enable it as a hook with
-> `git config core.hooksPath .githooks`.
+Creates the virtualenv, installs the package, runs the one-time Garmin login, and
+registers the server with Claude Code using this checkout's own path. Nothing to edit.
+Verify with `python scripts/doctor.py`, then restart Claude Code and ask it something.
+
+**Hosted** — after the local setup works:
+
+```bash
+python scripts/deploy.py
+```
+
+Provisions Azure, registers the Entra application, seeds your Garmin token, and prints
+the connector URL.
+
+## What leaves your machine
+
+- **Local mode:** nothing. The server talks to Garmin directly from your PC. Your Garmin
+  password is typed into a subprocess and never stored — only a refreshable token, in
+  `~/.garminconnect`.
+- **Hosted mode:** that token is uploaded to an Azure file share in your own
+  subscription, and your Garmin data passes through your own container. Requests come
+  from claude.ai's servers. See [docs/security.md](docs/security.md).
 
 ## Tools
 
@@ -75,76 +79,89 @@ the server is a subprocess Claude Code owns. Hosted mode is opt-in via
 > your watch. `create_strength_workout` uses Garmin's unofficial workout schema — check
 > the result in the Garmin Connect app and `delete_workout` if it's wrong.
 
-## Quick start (local)
+## Layout
 
-```powershell
-git clone https://github.com/jhoy1020/garmin-coach-mcp.git
-cd garmin-coach-mcp
-.\scripts\setup.ps1
+```
+src/garmin_coach_mcp/
+  server.py            tool definitions + entry point
+  config.py            settings; refuses to start on unsafe combinations
+  http_app.py          SecretGate - the auth ladder for hosted requests
+  oauth.py             validates Entra-issued tokens
+  oauth_broker.py      a small OAuth 2.1 server (the path real clients use)
+  ratelimit.py         token buckets for the unauthenticated endpoints
+  garmin_client.py     cached, token-authenticated Garmin client
+  analysis.py          strength-history and trend computations, argument clamps
+  strength_workout.py  Garmin workout payload builder
+  login.py             one-time interactive Garmin login
+scripts/               setup, deploy, doctor, rotate, secret scanner
+infra/                 Bicep for the hosted deployment
+tests/                 109 tests
+docs/                  setup, architecture, security, troubleshooting
 ```
 
-```bash
-git clone https://github.com/jhoy1020/garmin-coach-mcp.git
-cd garmin-coach-mcp
-./scripts/setup.sh
-```
+## Documentation
 
-That creates the virtualenv, installs the package, runs the one-time Garmin
-login, and registers the server with Claude Code using this checkout's own
-path. There is nothing to edit.
+| | |
+|---|---|
+| [docs/local-setup.md](docs/local-setup.md) | Run it on your PC |
+| [docs/remote-setup.md](docs/remote-setup.md) | Deploy to Azure with Microsoft sign-in |
+| [docs/architecture.md](docs/architecture.md) | How it's built and why |
+| [docs/security.md](docs/security.md) | Threat model, what protects what, rotating secrets |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Organised by what you actually see |
+| [CLAUDE.md](CLAUDE.md) | Context for AI agents working on this repo |
 
-Full walkthrough: [docs/local-setup.md](docs/local-setup.md).
+## Scripts
 
-## Quick start (hosted)
-
-```powershell
-python scripts/deploy.py
-```
-
-It provisions Azure, registers the Entra application, seeds your Garmin token
-onto the file share, and prints the connector URL. `--help` lists the options,
-including subscription and region.
-Full walkthrough: [docs/remote-setup.md](docs/remote-setup.md).
+| Task | Command |
+|---|---|
+| Set up locally | `python scripts/setup_local.py` |
+| Diagnose anything | `python scripts/doctor.py` (`--remote`, `--json`) |
+| Deploy to Azure | `python scripts/deploy.py` |
+| Register the Entra app | `python scripts/entra_app.py` |
+| Upload the Garmin token | `python scripts/seed_token.py` |
+| Rotate secrets | `python scripts/rotate_secrets.py --help` |
+| Get the connector URL | `python scripts/doctor.py --connector-url` |
+| Scan for secrets | `python scripts/check_secrets.py` |
 
 ## Configuration
+
+`.env.example` documents every setting. The ones you are most likely to touch:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `GARMIN_COACH_TRANSPORT` | `stdio` | `stdio` or `http` |
-| `GARMIN_COACH_SECRET` | — | Required for `http`. Minimum 32 chars |
-| `GARMIN_COACH_HOST` | `0.0.0.0` | HTTP bind address |
-| `GARMIN_COACH_PORT` | `8080` | HTTP port |
-| `GARMIN_COACH_READONLY` | off | Hide the three write tools |
+| `GARMIN_COACH_READONLY` | off | Hide the three write tools entirely |
 | `GARMINTOKENS` | `~/.garminconnect` | Where the Garmin OAuth token lives |
-| `GARMIN_COACH_ALLOWED_HOSTS` | localhost only | Host headers the MCP SDK will accept |
-| `GARMIN_COACH_TENANT_ID` | — | Entra tenant issuing tokens |
-| `GARMIN_COACH_CLIENT_ID` | — | Entra app ID; required audience on tokens |
-| `GARMIN_COACH_ALLOWED_OIDS` | — | Object IDs permitted to call the server |
-| `GARMIN_COACH_PUBLIC_URL` | — | This server's public URL, for RFC 9728 metadata |
+| `GARMIN_COACH_TIMEZONE` | your machine's | Container `TZ`; wrong value makes "today" wrong |
+| `GARMIN_COACH_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com` + loopback | Hosts that may receive an authorization code |
 
-The last four are all-or-nothing: set together they enable Microsoft sign-in; set
-partially the server refuses to start rather than advertising an auth flow that can't
-issue usable tokens.
+Hosted mode also needs the Entra values, which `scripts/deploy.py` sets for you — see
+[docs/remote-setup.md](docs/remote-setup.md) for the name mapping between what you type
+and what the container reads.
+
+`config.py` refuses to start on unsafe combinations rather than running half-secured:
+a partial Entra configuration, an `http` transport with no way to authenticate, a
+too-short secret, a non-https public URL, access logging alongside a URL secret, or a
+wildcard redirect-host allowlist without an explicit second opt-in.
 
 ## Tests
 
-```powershell
-.\.venv\Scripts\python.exe tests\test_http_gate.py
+```bash
+python scripts/setup_local.py --dev    # installs pytest
+python -m pytest
 ```
 
-These cover the shared-secret gate — the only thing between the public internet and
-your Garmin account when hosted — plus the configuration guards that stop the server
-starting in an unsafe combination.
+109 tests. The security-relevant ones are written to fail if the fix is reverted — the
+concurrency test genuinely serialises without the threadpool, and the rate-limiter test
+fails if the limiter key goes back to the spoofable leftmost `X-Forwarded-For` entry.
 
-## Troubleshooting
+## Contributing
 
-- **`garmin_not_authenticated`** — run `garmin-coach-login` (token missing or expired).
-  Hosted: re-run it locally, then re-upload the token to the file share.
-- **Server not connecting locally** — confirm the venv path in `claude mcp list`; the
-  command must point at `.venv\Scripts\python.exe`.
-- **No strength data** — the workout must be logged as a Strength activity *with
-  weights* on the watch for `get_exercise_sets` / `get_strength_history` to return
-  anything.
-- **Hosted returns 404 for everything** — the secret in the URL doesn't match
-  `GARMIN_COACH_SECRET`. A wrong secret is deliberately indistinguishable from a wrong
-  path.
+`python scripts/install_hooks.py` enables the pre-commit scanner (setup does this for
+you). It blocks credentials **and** personal data — this repository is public, and the
+thing that actually needed cleaning up was absolute paths and resource names, not keys.
+CI runs the same checks.
+
+## Licence
+
+[MIT](LICENSE).
