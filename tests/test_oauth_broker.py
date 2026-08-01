@@ -151,11 +151,29 @@ def test_valid_access_token_is_accepted() -> None:
     assert broker.validate_access_token(_access_token(broker)) is not None
 
 
-def test_audience_must_match_exactly_not_by_prefix() -> None:
+def test_audience_from_another_origin_is_rejected() -> None:
     """A prefix check accepts a token minted for `<our-url>.attacker.example`."""
     broker = _broker()
-    for aud in (f"{PUBLIC_URL}.attacker.example", f"{PUBLIC_URL}x", "https://elsewhere.example"):
+    for aud in (
+        f"{PUBLIC_URL}.attacker.example",
+        f"{PUBLIC_URL}x",
+        f"{PUBLIC_URL}.attacker.example/mcp",
+        "https://elsewhere.example",
+        "http://coach.example.com",  # right host, wrong scheme
+        "https://coach.example.com:8443/mcp",  # right host, wrong port
+    ):
         assert broker.validate_access_token(_access_token(broker, aud=aud)) is None, aud
+
+
+def test_audience_may_name_any_path_on_this_server() -> None:
+    """An MCP client's `resource` is the endpoint URI, so it carries a path.
+
+    Requiring `aud` to equal the bare public URL would reject every real token the
+    connector presents.
+    """
+    broker = _broker()
+    for aud in (PUBLIC_URL, f"{PUBLIC_URL}/mcp", f"{PUBLIC_URL}/some-secret/mcp"):
+        assert broker.validate_access_token(_access_token(broker, aud=aud)) is not None, aud
 
 
 def test_refresh_token_is_not_usable_as_an_access_token() -> None:

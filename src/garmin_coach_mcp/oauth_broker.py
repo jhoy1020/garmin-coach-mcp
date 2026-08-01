@@ -112,6 +112,31 @@ def load_allowed_redirect_hosts() -> frozenset[str]:
     return frozenset(hosts) if hosts else DEFAULT_ALLOWED_REDIRECT_HOSTS
 
 
+def _same_origin(candidate: Any, base: str) -> bool:
+    """Whether ``candidate`` names the same scheme/host/port as ``base``.
+
+    An MCP client's RFC 8707 ``resource`` is the server's canonical endpoint URI, so it
+    carries a path (``https://host/mcp``) that our configured public URL does not. The
+    path therefore has to be allowed to differ — but only the path.
+
+    A ``startswith`` test allows that too, and also allows ``https://host.attacker
+    .example``, which is a different server entirely. Comparing parsed origins accepts
+    the first and rejects the second.
+    """
+    if not isinstance(candidate, str):
+        return False
+    try:
+        a, b = urllib.parse.urlparse(candidate), urllib.parse.urlparse(base)
+    except ValueError:
+        return False
+    return (
+        bool(a.hostname)
+        and a.scheme == b.scheme
+        and a.hostname.lower() == (b.hostname or "").lower()
+        and a.port == b.port
+    )
+
+
 def _redirect_uri_ok(uri: Any, allowed_hosts: frozenset[str]) -> bool:
     """Whether a registration may nominate ``uri`` as a redirect target.
 
@@ -348,11 +373,12 @@ class Broker:
                 redirect_uri, "invalid_request", q.get("state", ""),
                 "PKCE with S256 is required",
             )
-        # RFC 8707: the only resource we can issue a token for is ourselves. Echoing an
-        # arbitrary caller-supplied value into `aud` would make the audience binding
-        # decorative — the point of the claim is that it names *this* server.
+        # RFC 8707: the only resource we can issue a token for is ourselves. The client
+        # names an endpoint on this server, so the path may differ from our configured
+        # public URL — but echoing an arbitrary caller-supplied value into `aud` would
+        # make the audience binding decorative, so the origin must be ours.
         resource = (q.get("resource") or self.public_url).rstrip("/")
-        if resource != self.public_url:
+        if not _same_origin(resource, self.public_url):
             return self._redirect_error(
                 redirect_uri, "invalid_target", q.get("state", ""),
                 "resource must identify this server",
@@ -603,14 +629,18 @@ class Broker:
                 self._signing_secret,
                 algorithms=["HS256"],
                 issuer=self.public_url,
-                # Exact audience match. A prefix test would accept a token minted for
-                # `https://our-host.attacker.example`, which is precisely the confusion
-                # the `aud` claim exists to prevent.
-                audience=self.public_url,
                 leeway=60,
-                options={"require": ["exp", "iat", "aud", "iss"]},
+                # Audience is checked below rather than here: it names an endpoint on
+                # this server, so its path isn't fixed and PyJWT's equality test would
+                # reject a legitimate token.
+                options={"verify_aud": False, "require": ["exp", "iat", "aud", "iss"]},
             )
         except Exception:  # noqa: BLE001
+            return None
+        # Origin comparison, not a prefix test: the path may vary, the server may not.
+        # `startswith` would accept a token minted for `https://our-host.attacker
+        # .example`, which is exactly the confusion `aud` exists to prevent.
+        if not _same_origin(claims.get("aud"), self.public_url):
             return None
         if claims.get("typ") != "access":
             return None
