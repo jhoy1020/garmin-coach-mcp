@@ -13,6 +13,12 @@ param tags object = {}
 @description('Name of the file share mounted into the container.')
 param fileShareName string = 'garmin-tokens'
 
+@description('''
+Source IP ranges permitted to reach the storage account. Leave empty to accept traffic
+from any network (see the note below on why that is the default).
+''')
+param allowedIpRules array = []
+
 resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: name
   location: location
@@ -31,9 +37,25 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     supportsHttpsTrafficOnly: true
     minimumTlsVersion: 'TLS1_2'
     publicNetworkAccess: 'Enabled'
+
+    // ⚠️ Accepted risk, stated plainly: with `allowedIpRules` empty this account is
+    // reachable from any network, and the share holds a live Garmin refresh token. The
+    // account key is therefore the *only* control on it — a leaked key is directly
+    // convertible to the Garmin account, from anywhere.
+    //
+    // It is left open because the mount is SMB from a Consumption-profile Container
+    // Apps environment with no VNet integration: there is no stable outbound IP to
+    // allowlist, and `AzureServices` bypass does not cover Container Apps file mounts.
+    // Setting defaultAction to Deny here without first integrating the environment
+    // into a VNet breaks the mount, and the app fails to start.
+    //
+    // To close it properly: give the managed environment VNet integration, add a
+    // service endpoint or private endpoint for Microsoft.Storage on its subnet, then
+    // pass that subnet (or its egress IP) in via `allowedIpRules`.
     networkAcls: {
       bypass: 'AzureServices'
-      defaultAction: 'Allow'
+      defaultAction: empty(allowedIpRules) ? 'Allow' : 'Deny'
+      ipRules: [for cidr in allowedIpRules: { value: cidr, action: 'Allow' }]
     }
   }
 }

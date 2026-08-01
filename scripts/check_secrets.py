@@ -31,7 +31,8 @@ FORBIDDEN = (
 PATTERNS = {
     "Entra client secret": re.compile(r"\b[A-Za-z0-9_~.-]{3}8Q~[A-Za-z0-9_~.-]{31,}"),
     "JWT": re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-    "Azure storage key": re.compile(r"\b[A-Za-z0-9+/]{86}==="),
+    # A storage key is 64 random bytes, so 88 base64 characters ending in exactly "==".
+    "Azure storage key": re.compile(r"\b[A-Za-z0-9+/]{86}=="),
     "connection string": re.compile(r"AccountKey=[A-Za-z0-9+/=]{20,}"),
     "private key block": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     "assigned secret": re.compile(

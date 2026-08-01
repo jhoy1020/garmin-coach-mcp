@@ -121,6 +121,33 @@ def test_secret_with_appended_characters_is_rejected() -> None:
     assert stub.reached == []
 
 
+def test_non_ascii_path_is_a_404_not_a_500() -> None:
+    """hmac.compare_digest raises TypeError on non-ASCII str.
+
+    Comparing str rather than bytes turned any request for a path with an accented
+    character into an unhandled 500 — which tells a scanner a Python app is here, the
+    one thing the 404 above is for.
+    """
+    client, stub = _client()
+    with client:
+        assert client.get("/é/mcp").status_code == 404
+        # Sent as raw bytes: a real client can put any byte in a header, and the gate
+        # decodes it as latin-1, so this is the header equivalent of the path above.
+        assert client.get(
+            "/mcp", headers={"Authorization": "Bearer é".encode("latin-1")}
+        ).status_code == 404
+    assert stub.reached == []
+
+
+def test_security_headers_are_present() -> None:
+    client, _ = _client()
+    with client:
+        for response in (client.get("/mcp"), client.get(f"/{SECRET}/mcp")):
+            assert response.headers["strict-transport-security"].startswith("max-age=")
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["referrer-policy"] == "no-referrer"
+
+
 def test_http_transport_requires_a_secret() -> None:
     env = {"GARMIN_COACH_TRANSPORT": "http"}
     old = {k: os.environ.get(k) for k in ("GARMIN_COACH_TRANSPORT", "GARMIN_COACH_SECRET")}

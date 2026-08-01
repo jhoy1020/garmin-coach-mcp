@@ -118,6 +118,14 @@ class TokenValidator:
         except Exception as exc:  # noqa: BLE001 - signature, expiry, audience, issuer
             raise TokenError(f"token rejected: {exc}") from exc
 
+        # `aud` alone doesn't separate an access token from an ID token: Entra puts the
+        # bare client-id in both. ID tokens carry no `scp`/`roles`, so requiring the
+        # delegated scope is what makes this an access-token check rather than a
+        # "was this minted for our app at all" check.
+        granted = set((claims.get("scp") or "").split()) | set(claims.get("roles") or [])
+        if "mcp.access" not in granted:
+            raise TokenError("token does not carry the mcp.access scope")
+
         oid = claims.get("oid") or claims.get("sub")
         if not oid:
             raise TokenError("token carries no oid claim")

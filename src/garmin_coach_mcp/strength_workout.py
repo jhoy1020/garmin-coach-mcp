@@ -19,6 +19,40 @@ _COND_REPS = {"conditionTypeId": 10, "conditionTypeKey": "reps"}
 _COND_TIME = {"conditionTypeId": 2, "conditionTypeKey": "time"}
 _KG = {"unitKey": "kilogram"}
 
+# Bounds on model-supplied values. These aren't safety limits on the lifter, they are
+# limits on what we will send to Garmin: an LLM that emits reps=1000000000 should get a
+# readable error back, not have that number uploaded to a real account.
+MAX_EXERCISES = 30
+MAX_SETS = 20
+MAX_REPS = 100
+MAX_REST_SECONDS = 3600
+MAX_WEIGHT_KG = 500.0
+
+
+def _bounded(value: Any, *, default: int, low: int, high: int, label: str) -> int:
+    """Coerce a model-supplied count to an int within [low, high], or raise."""
+    if value is None or value == "":
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a whole number, got {value!r}.") from exc
+    if not low <= number <= high:
+        raise ValueError(f"{label} must be between {low} and {high}, got {number}.")
+    return number
+
+
+def _label(value: Any) -> str | None:
+    """Accept a short string for a Garmin category/exercise key, or nothing."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"expected a string, got {type(value).__name__}.")
+    text = value.strip()
+    if len(text) > 100:
+        raise ValueError("exercise category/name is too long.")
+    return text or None
+
 
 def _exercise_step(order: int, reps: int, weight_kg: float | None,
                    category: str, exercise_name: str | None) -> dict[str, Any]:
@@ -63,18 +97,40 @@ def build_strength_workout(name: str, exercises: list[dict[str, Any]]) -> dict[s
               "rest_seconds": 90            # optional (default 90)
             }
     """
+    if not isinstance(exercises, list):
+        raise ValueError("exercises must be a list of objects.")
     if not exercises:
         raise ValueError("At least one exercise is required.")
+    if len(exercises) > MAX_EXERCISES:
+        raise ValueError(f"At most {MAX_EXERCISES} exercises per workout.")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("A workout name is required.")
+    name = name.strip()[:100]
 
     steps: list[dict[str, Any]] = []
     order = 1
     for ex in exercises:
-        sets = int(ex.get("sets") or 1)
-        reps = int(ex.get("reps") or 1)
+        # Every value here originates in the model, so nothing is assumed about shape
+        # or magnitude. Raise ValueError rather than letting an AttributeError or an
+        # absurd rep count reach Garmin — the caller turns ValueError into a readable
+        # error, and anything else into an unhandled traceback.
+        if not isinstance(ex, dict):
+            raise ValueError(f"Each exercise must be an object, got {type(ex).__name__}.")
+        sets = _bounded(ex.get("sets"), default=1, low=1, high=MAX_SETS, label="sets")
+        reps = _bounded(ex.get("reps"), default=1, low=1, high=MAX_REPS, label="reps")
+        rest = _bounded(
+            ex.get("rest_seconds"), default=90, low=0, high=MAX_REST_SECONDS, label="rest_seconds"
+        )
         weight = ex.get("weight_kg")
-        rest = int(ex.get("rest_seconds") or 90)
-        category = ex.get("category") or "OTHER"
-        exercise_name = ex.get("exercise_name")
+        if weight is not None:
+            try:
+                weight = float(weight)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"weight_kg must be a number, got {weight!r}.") from exc
+            if not 0 <= weight <= MAX_WEIGHT_KG:
+                raise ValueError(f"weight_kg must be between 0 and {MAX_WEIGHT_KG}.")
+        category = _label(ex.get("category")) or "OTHER"
+        exercise_name = _label(ex.get("exercise_name"))
 
         # One repeat group per exercise: [work set, rest] x sets
         child_order = 1

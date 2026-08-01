@@ -20,10 +20,13 @@ unchanged; we only broker the protocol mismatch.
 
 Design notes
 ------------
-*Everything is stateless except authorization codes.* Client registrations, access
-tokens and refresh tokens are all signed JWTs carrying their own state, so a container
-restart doesn't sign you out or invalidate a registration. Only authorization codes are
-held in memory, and they live for sixty seconds — losing those mid-flow costs a retry.
+*Almost everything is stateless.* Client registrations, access tokens and refresh
+tokens are all signed JWTs carrying their own state, so a container restart doesn't
+sign you out or invalidate a registration. What is held in memory is small and
+short-lived: in-flight authorizations, sixty-second authorization codes, and the ids of
+refresh tokens already redeemed. Losing any of it to a restart costs at most one retry
+— with the caveat that a restart also forgets which refresh tokens were spent, so
+rotation detects replay only within the lifetime of a single container.
 
 *Tokens are HS256.* We are both the issuer and the only verifier, so a shared signing
 secret is simpler and has fewer failure modes than distributing a public key.
@@ -34,6 +37,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import os
 import secrets
 import time
 import urllib.parse
@@ -44,10 +49,32 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
+logger = logging.getLogger(__name__)
+
 # Short enough that a stolen code is near-useless, long enough for a browser redirect.
 AUTH_CODE_TTL_SECONDS = 60
 ACCESS_TOKEN_TTL_SECONDS = 3600
-REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
+# Refresh tokens rotate on every use, so this only bounds how long an *idle* session
+# stays resumable. A week is plenty for that and keeps a stolen token short-lived.
+REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 3600
+# A registration is a durable credential; expire it so an abandoned one can't be
+# revived months later.
+CLIENT_REGISTRATION_TTL_SECONDS = 90 * 24 * 3600
+
+# In-flight authorizations are held in memory and both /register and /authorize are
+# necessarily unauthenticated, so the dict needs a hard ceiling — not just a TTL — or
+# a stranger can grow it until the container is OOM-killed.
+MAX_PENDING_AUTHS = 256
+PENDING_AUTH_TTL_SECONDS = 300
+
+# Hosts we will hand an authorization code to. Registration is open by RFC 7591, so
+# without this an attacker can register their own redirect target, send the owner a
+# link to *our* /authorize, and collect a code for the owner's account. Restricting
+# the destination is what makes that attack pointless: the code can only ever be
+# delivered to a real MCP client the owner already uses.
+DEFAULT_ALLOWED_REDIRECT_HOSTS = frozenset(
+    {"claude.ai", "claude.com", "localhost", "127.0.0.1", "::1"}
+)
 
 REGISTER_PATH = "/register"
 AUTHORIZE_PATH = "/authorize"
@@ -69,6 +96,50 @@ def _pkce_matches(verifier: str, challenge: str, method: str) -> bool:
         return _b64url(hashlib.sha256(verifier.encode()).digest()) == challenge
     # OAuth 2.1 removes "plain"; rejecting it here keeps us from silently downgrading.
     return False
+
+
+def load_allowed_redirect_hosts() -> frozenset[str]:
+    """Hosts permitted as registration redirect targets.
+
+    Override with ``GARMIN_COACH_ALLOWED_REDIRECT_HOSTS`` (comma-separated) when using
+    a client the default set doesn't cover. Set it to ``*`` to accept any host, which
+    restores RFC 7591's open behaviour and the phishing exposure that comes with it.
+    """
+    raw = (os.getenv("GARMIN_COACH_ALLOWED_REDIRECT_HOSTS") or "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_REDIRECT_HOSTS
+    hosts = {h.strip().lower() for h in raw.split(",") if h.strip()}
+    return frozenset(hosts) if hosts else DEFAULT_ALLOWED_REDIRECT_HOSTS
+
+
+def _redirect_uri_ok(uri: Any, allowed_hosts: frozenset[str]) -> bool:
+    """Whether a registration may nominate ``uri`` as a redirect target.
+
+    Parses and compares the host rather than testing a string prefix. A prefix test
+    accepts ``http://localhost.attacker.example`` — the host is ``localhost.attacker
+    .example``, not localhost, and the code would be delivered to a stranger in
+    cleartext.
+    """
+    if not isinstance(uri, str) or len(uri) > 2048:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(uri)
+    except ValueError:
+        return False
+    if parsed.fragment:  # RFC 6749 §3.1.2 forbids a fragment on a redirect URI
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    # Plaintext is tolerable only to a loopback address, where there is no network hop.
+    if parsed.scheme == "http":
+        if host not in {"localhost", "127.0.0.1", "::1"}:
+            return False
+    elif parsed.scheme != "https":
+        return False
+    if "*" in allowed_hosts:
+        return True
+    return host in allowed_hosts
 
 
 @dataclass
@@ -109,15 +180,25 @@ class Broker:
         entra_client_secret: str,
         allowed_oids: frozenset[str],
         signing_secret: str,
+        allowed_redirect_hosts: frozenset[str] | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
         self.tenant_id = tenant_id
         self.entra_client_id = entra_client_id
         self.entra_client_secret = entra_client_secret
         self.allowed_oids = allowed_oids
+        self.allowed_redirect_hosts = (
+            allowed_redirect_hosts
+            if allowed_redirect_hosts is not None
+            else DEFAULT_ALLOWED_REDIRECT_HOSTS
+        )
         self._signing_secret = signing_secret
         self._pending: dict[str, PendingAuth] = {}
         self._codes: dict[str, IssuedCode] = {}
+        # Refresh tokens rotate, so a jti presented twice means the token was replayed
+        # — either by an attacker or by a client that kept a copy. Either way the
+        # session is no longer trustworthy.
+        self._spent_refresh_jtis: dict[str, float] = {}
 
     # ---------------------------------------------------------------- Entra URLs
     @property
@@ -170,6 +251,11 @@ class Broker:
         redirect URIs, so no server-side store is needed and a restart can't orphan a
         registration. It is not a bearer credential — possession grants nothing without
         completing the full flow, which still requires an Entra sign-in.
+
+        Registration is open to anyone who can reach the endpoint, because that is what
+        RFC 7591 is, so the redirect host allowlist is doing the real work here: it is
+        the only thing stopping a stranger from registering their own callback and
+        phishing the owner through our own /authorize.
         """
         redirect_uris = body.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not redirect_uris:
@@ -177,18 +263,33 @@ class Broker:
                 {"error": "invalid_redirect_uri", "error_description": "redirect_uris is required"},
                 status_code=400,
             )
+        if len(redirect_uris) > 10:
+            return JSONResponse(
+                {"error": "invalid_redirect_uri", "error_description": "too many redirect_uris"},
+                status_code=400,
+            )
         for uri in redirect_uris:
-            if not isinstance(uri, str) or not uri.startswith(("https://", "http://localhost")):
+            if not _redirect_uri_ok(uri, self.allowed_redirect_hosts):
+                logger.warning("rejected client registration for redirect_uri %r", uri)
                 return JSONResponse(
                     {
                         "error": "invalid_redirect_uri",
-                        "error_description": f"redirect URIs must be https or http://localhost: {uri}",
+                        "error_description": (
+                            "redirect_uri must be https (or http on loopback) and its host "
+                            "must appear in GARMIN_COACH_ALLOWED_REDIRECT_HOSTS"
+                        ),
                     },
                     status_code=400,
                 )
 
+        now = int(time.time())
         client_id = jwt.encode(
-            {"redirect_uris": redirect_uris, "iat": int(time.time()), "typ": "client"},
+            {
+                "redirect_uris": redirect_uris,
+                "iat": now,
+                "exp": now + CLIENT_REGISTRATION_TTL_SECONDS,
+                "typ": "client",
+            },
             self._signing_secret,
             algorithm="HS256",
         )
@@ -212,7 +313,12 @@ class Broker:
         if claims.get("typ") != "client":
             return None
         uris = claims.get("redirect_uris")
-        return uris if isinstance(uris, list) else None
+        if not isinstance(uris, list):
+            return None
+        # Re-check against the current allowlist rather than trusting what registration
+        # accepted. A client_id signed before the allowlist existed — or before a host
+        # was removed from it — must not keep working on the strength of its signature.
+        return [u for u in uris if _redirect_uri_ok(u, self.allowed_redirect_hosts)] or None
 
     # ------------------------------------------------------------------ authorize
     def authorize(self, request: Request) -> Response:
@@ -242,6 +348,15 @@ class Broker:
                 redirect_uri, "invalid_request", q.get("state", ""),
                 "PKCE with S256 is required",
             )
+        # RFC 8707: the only resource we can issue a token for is ourselves. Echoing an
+        # arbitrary caller-supplied value into `aud` would make the audience binding
+        # decorative — the point of the claim is that it names *this* server.
+        resource = (q.get("resource") or self.public_url).rstrip("/")
+        if resource != self.public_url:
+            return self._redirect_error(
+                redirect_uri, "invalid_target", q.get("state", ""),
+                "resource must identify this server",
+            )
 
         handle = secrets.token_urlsafe(24)
         self._sweep()
@@ -251,9 +366,7 @@ class Broker:
             code_challenge=code_challenge,
             code_challenge_method=method,
             client_state=q.get("state", ""),
-            # Recorded so the issued token can be audience-bound to what the client
-            # actually asked for, which is the security property `resource` exists for.
-            resource=q.get("resource", self.public_url),
+            resource=resource,
             scope=q.get("scope", "mcp.access"),
         )
 
@@ -307,16 +420,21 @@ class Broker:
 
         try:
             claims = await self._exchange_with_entra(code)
-        except Exception as exc:  # noqa: BLE001 - surfaced to the client as access_denied
+        except Exception:  # noqa: BLE001 - surfaced to the client as access_denied
+            # The detail goes to the log, not into the redirect. Entra's error bodies
+            # carry correlation and tenant identifiers, and the redirect target is a
+            # third party whose access log we do not control.
+            logger.exception("Entra token exchange failed")
             return self._redirect_error(
                 pending.redirect_uri, "access_denied", pending.client_state,
-                f"Microsoft sign-in could not be completed: {exc}",
+                "Microsoft sign-in could not be completed.",
             )
 
         oid = claims.get("oid")
         if not oid or oid not in self.allowed_oids:
             # Authentication succeeded, authorization did not. Deliberately vague to
             # the client; the operator sees the detail in the logs.
+            logger.warning("rejected sign-in for non-allowlisted oid %r", oid)
             return self._redirect_error(
                 pending.redirect_uri, "access_denied", pending.client_state,
                 "This account is not permitted to use this server.",
@@ -401,6 +519,7 @@ class Broker:
         return self._token_response(issued.user_oid, issued.resource, issued.scope)
 
     def _grant_refresh(self, form: Any) -> Response:
+        self._sweep()
         try:
             claims = jwt.decode(
                 str(form.get("refresh_token", "")),
@@ -413,11 +532,23 @@ class Broker:
             return JSONResponse({"error": "invalid_grant", "error_description": "refresh token rejected"}, status_code=400)
         if claims.get("typ") != "refresh":
             return JSONResponse({"error": "invalid_grant", "error_description": "not a refresh token"}, status_code=400)
+        # Rotation: each refresh token is redeemable once. A second presentation means
+        # a copy is in circulation, so the honest response is to stop honouring the
+        # chain rather than to keep serving both holders (OAuth 2.1 §4.14.2).
+        jti = claims.get("jti")
+        if not isinstance(jti, str) or not jti:
+            return JSONResponse({"error": "invalid_grant", "error_description": "refresh token rejected"}, status_code=400)
+        if jti in self._spent_refresh_jtis:
+            logger.warning("refresh token replay detected for sub %r", claims.get("sub"))
+            return JSONResponse({"error": "invalid_grant", "error_description": "refresh token already used"}, status_code=400)
         # Re-check the allowlist on refresh so revoking access doesn't wait an hour.
         oid = claims.get("sub", "")
         if oid not in self.allowed_oids:
             return JSONResponse({"error": "invalid_grant", "error_description": "user no longer permitted"}, status_code=400)
-        return self._token_response(oid, claims.get("aud_resource", self.public_url), claims.get("scope", "mcp.access"))
+
+        exp = claims.get("exp")
+        self._spent_refresh_jtis[jti] = float(exp) if isinstance(exp, (int, float)) else time.time()
+        return self._token_response(oid, self.public_url, claims.get("scope", "mcp.access"))
 
     def _token_response(self, oid: str, resource: str, scope: str) -> Response:
         now = int(time.time())
@@ -442,8 +573,10 @@ class Broker:
                 "aud": self.public_url,
                 "sub": oid,
                 "scope": scope,
-                "aud_resource": resource,
                 "typ": "refresh",
+                # Identifies this token so redeeming it can retire it; without a jti a
+                # stateless refresh token is replayable for its whole lifetime.
+                "jti": secrets.token_urlsafe(16),
                 "iat": now,
                 "exp": now + REFRESH_TOKEN_TTL_SECONDS,
             },
@@ -470,35 +603,43 @@ class Broker:
                 self._signing_secret,
                 algorithms=["HS256"],
                 issuer=self.public_url,
+                # Exact audience match. A prefix test would accept a token minted for
+                # `https://our-host.attacker.example`, which is precisely the confusion
+                # the `aud` claim exists to prevent.
+                audience=self.public_url,
                 leeway=60,
-                # Audience is checked below rather than here: the same server is
-                # reachable at more than one path, so the acceptable set isn't fixed.
-                options={"verify_aud": False},
+                options={"require": ["exp", "iat", "aud", "iss"]},
             )
         except Exception:  # noqa: BLE001
             return None
-        # Still audience-bound — the token must have been issued for this server.
-        aud = claims.get("aud", "")
-        if not isinstance(aud, str) or not aud.startswith(self.public_url):
+        if claims.get("typ") != "access":
             return None
-        if True:
-            if claims.get("typ") != "access":
-                return None
-            if claims.get("sub") not in self.allowed_oids:
-                return None
-            return claims
-        return None
+        if claims.get("sub") not in self.allowed_oids:
+            return None
+        return claims
 
     # -------------------------------------------------------------------- upkeep
     def _sweep(self) -> None:
         """Drop expired in-flight state. Cheap, and bounds memory without a task."""
         now = time.time()
         for handle, pending in list(self._pending.items()):
-            if now - pending.created_at > 600:
+            if now - pending.created_at > PENDING_AUTH_TTL_SECONDS:
+                self._pending.pop(handle, None)
+        # A TTL alone doesn't bound an unauthenticated endpoint: a caller can create
+        # entries faster than they expire. Evict oldest-first once over the ceiling so
+        # the worst an attacker achieves is knocking out their own in-flight sign-ins.
+        if len(self._pending) > MAX_PENDING_AUTHS:
+            oldest = sorted(self._pending.items(), key=lambda kv: kv[1].created_at)
+            for handle, _ in oldest[: len(self._pending) - MAX_PENDING_AUTHS]:
                 self._pending.pop(handle, None)
         for code, issued in list(self._codes.items()):
             if now - issued.created_at > AUTH_CODE_TTL_SECONDS:
                 self._codes.pop(code, None)
+        # A spent jti only needs remembering until the token it names would have
+        # expired anyway; after that the signature check rejects it on its own.
+        for jti, expires_at in list(self._spent_refresh_jtis.items()):
+            if now > expires_at:
+                self._spent_refresh_jtis.pop(jti, None)
 
 
 async def dispatch(broker: Broker, path: str, scope: Any, receive: Any, send: Any) -> bool:

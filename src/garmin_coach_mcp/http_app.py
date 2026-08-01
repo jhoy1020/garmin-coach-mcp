@@ -47,6 +47,34 @@ def _bearer_token(scope: Scope) -> str | None:
     return None
 
 
+# Applied to every HTTP response. HSTS matters because the broker's /authorize and
+# /oauth/callback are opened in a real browser; nosniff and no-referrer keep tokens and
+# codes in the URL from leaking sideways out of that browser.
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"strict-transport-security", b"max-age=31536000; includeSubDomains"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+)
+
+
+def _harden(send: Send) -> Send:
+    """Wrap ``send`` so security headers are added to whatever the app responds with.
+
+    Done at the outermost layer so it also covers responses from the wrapped MCP
+    application, which we don't otherwise control.
+    """
+
+    async def wrapped(message: dict[str, Any]) -> None:
+        if message.get("type") == "http.response.start":
+            headers = list(message.get("headers") or [])
+            present = {name.lower() for name, _ in headers}
+            headers.extend((n, v) for n, v in _SECURITY_HEADERS if n not in present)
+            message = {**message, "headers": headers}
+        await send(message)
+
+    return wrapped
+
+
 def _split_first_segment(path: str) -> tuple[str, str]:
     """Split ``/first/rest`` into ``("first", "/rest")``.
 
@@ -103,7 +131,15 @@ class SecretGate:
             return False
         # Constant-time on both routes. The path form is the one an attacker can
         # actually iterate against, so it gets the same treatment as the header.
-        return hmac.compare_digest(candidate, self._secret)
+        #
+        # Compared as bytes, not str: compare_digest raises TypeError on a str holding
+        # any codepoint above 127, and both inputs are attacker-controlled. A request
+        # for /%C3%A9/mcp would otherwise return a 500 — which tells a scanner there is
+        # a Python application here, the exact thing the 404 below exists to withhold.
+        return hmac.compare_digest(
+            candidate.encode("utf-8", "surrogatepass"),
+            self._secret.encode("utf-8", "surrogatepass"),
+        )
 
     def _oauth_ok(self, token: str | None) -> bool:
         if self._validator is None or not token:
@@ -129,6 +165,7 @@ class SecretGate:
             await self._deny(scope, receive, send)
             return
 
+        send = _harden(send)
         path: str = scope.get("path", "/")
 
         # The broker's own OAuth endpoints are necessarily unauthenticated — they are
@@ -188,9 +225,14 @@ class SecretGate:
 
         if self._oauth is not None:
             # With sign-in configured the spec requires telling the client where to
-            # authenticate, so the 404 camouflage is traded for a 401 challenge. The
-            # ingress IP allowlist is what keeps that advertisement off the open
-            # internet.
+            # authenticate, so the 404 camouflage is traded for a 401 challenge.
+            #
+            # Be clear about what that costs: ingress is open to the internet (the
+            # allowedClientCidrs allowlist in the Bicep template is empty, because
+            # restricting it broke the connector), so this 401 does advertise the
+            # server to anything that probes it. What it advertises is only "an OAuth
+            # resource lives here" — every path past this point still requires a token
+            # signed by us for an allowlisted Entra user.
             from .oauth import challenge_header
 
             await PlainTextResponse(

@@ -16,6 +16,7 @@ import datetime as _dt
 import sys
 from typing import Any
 
+from garminconnect import GarminConnectTooManyRequestsError
 from mcp.server.fastmcp import FastMCP
 
 from . import analysis, config, http_app
@@ -287,11 +288,8 @@ def get_trends(metric: str, weeks: int = 8, sample_days: int = 7) -> Any:
     # arguments come from the model, and "daily resting HR for the past year" would
     # otherwise be 365 sequential calls against an unofficial API — the shape of
     # request that gets an account rate-limited. Clamp rather than trust.
-    weeks = min(max(1, weeks), MAX_TREND_WEEKS)
+    weeks, sample_days = analysis.clamp_trend_window(weeks, sample_days)
     total_days = weeks * 7
-    sample_days = max(1, sample_days)
-    if total_days // sample_days > MAX_TREND_POINTS:
-        sample_days = max(1, total_days // MAX_TREND_POINTS)
 
     series: list[dict[str, Any]] = []
     truncated: str | None = None
@@ -480,6 +478,10 @@ def main() -> None:
     """
     try:
         settings = config.load_settings()
+        # Inside the try: load_broker raises ConfigError too, and calling it in the
+        # serve() argument list below would let a missing broker secret escape as a
+        # traceback instead of the clean message this handler exists to print.
+        broker = config.load_broker(settings) if settings.is_http else None
     except config.ConfigError as exc:
         # stderr, not stdout: on stdio the transport owns stdout and any stray write
         # there corrupts the protocol stream.
@@ -497,7 +499,7 @@ def main() -> None:
             port=settings.port,
             secret=settings.secret,
             oauth_config=settings.oauth,
-            broker=config.load_broker(settings),
+            broker=broker,
         )
     else:
         mcp.run()

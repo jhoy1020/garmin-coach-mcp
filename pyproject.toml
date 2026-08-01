@@ -15,6 +15,10 @@ dependencies = [
     # both in, but the container depends on them directly so pin them explicitly.
     "starlette>=0.37",
     "uvicorn>=0.30",
+    # The OAuth broker calls Entra's token endpoint with it. Also arrives via `mcp`
+    # today, but an import inside a request handler fails at runtime rather than at
+    # build time if that ever stops being true.
+    "httpx>=0.27",
     # Validates Entra-issued access tokens in hosted mode.
     "PyJWT[crypto]>=2.8",
 ]

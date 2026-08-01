@@ -156,7 +156,7 @@ def load_broker(settings: "Settings"):
             "it signs every access token this server issues."
         )
 
-    from .oauth_broker import Broker
+    from .oauth_broker import Broker, load_allowed_redirect_hosts
 
     return Broker(
         public_url=settings.oauth.resource_url,
@@ -165,4 +165,5 @@ def load_broker(settings: "Settings"):
         entra_client_secret=entra_secret,
         allowed_oids=settings.oauth.allowed_oids,
         signing_secret=signing,
+        allowed_redirect_hosts=load_allowed_redirect_hosts(),
     )

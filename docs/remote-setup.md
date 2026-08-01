@@ -118,8 +118,6 @@ $tok = az account get-access-token --scope "api://$app/.default" --query accessT
 curl -H "Authorization: Bearer $tok" "$(azd env get-value SERVICE_SERVER_URI)/healthz"
 ```
 
-That only works from an allowlisted IP — see *Network restriction* below.
-
 **To allow another person:** assign them to the enterprise app **and** add their object
 ID to `ALLOWED_USER_OIDS`. Both are required; neither alone grants access.
 
@@ -129,25 +127,33 @@ and re-paste it into the connector.
 
 ## Network restriction
 
-Ingress only accepts traffic from **`160.79.104.0/21`**, Anthropic's published egress
-range (https://platform.claude.com/docs/en/api/ip-addresses). Everything else gets a 403
-before reaching the app.
+**Ingress is currently open to the internet.** The `allowedClientCidrs` parameter in
+`infra/modules/container-app.bicep` exists but is left empty, because restricting it to
+Anthropic's published egress range (`160.79.104.0/21`) broke the connector. Assume
+anything on the internet can reach the endpoint and get a `401` from it; authentication
+is what protects the data, not the network.
 
-This is not authentication — that range carries every Anthropic customer's connector
-traffic — but it takes the attacker set from "the whole internet" to "someone who can
-point a claude.ai connector at your URL", and it keeps the OAuth discovery document off
-the open internet.
+Because ingress is open, these endpoints answer unauthenticated by necessity — they are
+how a client learns where to sign in and completes a sign-in:
 
-To test from your own machine, add your IP temporarily and remove it after:
+`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`,
+`/register`, `/authorize`, `/token`, `/oauth/callback`
+
+`/register` is RFC 7591 dynamic client registration and accepts a registration from
+anyone. What keeps that from being useful to an attacker is the redirect-host allowlist
+(`GARMIN_COACH_ALLOWED_REDIRECT_HOSTS`, default `claude.ai,claude.com` plus loopback):
+an authorization code can only ever be delivered to a host on that list, so registering
+a callback you control is not possible. **Do not set it to `*`** — that restores RFC
+7591's open behaviour and with it a working phishing path against your own account.
+
+If you do want the network restriction back, pass a real value from `infra/main.bicep`
+and confirm the connector still works end to end:
 
 ```powershell
 az containerapp ingress access-restriction set -n <app> -g rg-<environment-name> `
   --rule-name temp --ip-address "$(curl -s https://api.ipify.org)/32" --action Allow
 az containerapp ingress access-restriction remove -n <app> -g rg-<environment-name> --rule-name temp
 ```
-
-The range is IPv4-only with no JSON feed, so if the connector ever breaks for no obvious
-reason, re-check that page first.
 
 ## 4b. Add it to Claude
 
