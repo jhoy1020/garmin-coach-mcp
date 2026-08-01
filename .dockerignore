@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+
+# Never let a Garmin token reach an image layer — it is seeded into the Azure Files
+# mount at deploy time instead.
+.garminconnect/
+garmin_tokens.json
+
+# Not part of the runtime image.
+.azure/
+.git/
+.gitignore
+infra/
+docs/
+training/
+azure.yaml

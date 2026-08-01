@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": {
+      "value": "${AZURE_ENV_NAME}"
+    },
+    "location": {
+      "value": "${AZURE_LOCATION}"
+    },
+    "mcpSecret": {
+      "value": "${MCP_SECRET}"
+    },
+    "readOnly": {
+      "value": "${GARMIN_COACH_READONLY=false}"
+    },
+    "entraTenantId": {
+      "value": "${ENTRA_TENANT_ID}"
+    },
+    "entraClientId": {
+      "value": "${ENTRA_CLIENT_ID}"
+    },
+    "allowedUserOids": {
+      "value": "${ALLOWED_USER_OIDS}"
+    },
+    "entraClientSecret": {
+      "value": "${ENTRA_CLIENT_SECRET}"
+    },
+    "brokerSecret": {
+      "value": "${BROKER_SECRET}"
+    },
+    "accessLog": {
+      "value": "${GARMIN_COACH_ACCESS_LOG=false}"
+    }
+  }
+}

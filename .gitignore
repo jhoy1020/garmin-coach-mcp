@@ -1,0 +1,52 @@
+# ---------------------------------------------------------------------------
+# Secrets. Nothing below this line may ever reach a public repository.
+# ---------------------------------------------------------------------------
+
+# azd environment state. .azure/<env>/.env holds live values for MCP_SECRET,
+# ENTRA_CLIENT_SECRET and BROKER_SECRET — the three credentials that between them
+# grant full access to the deployed server.
+#
+# Excluded wholesale, with no exceptions. A negation here would not work anyway
+# (git does not descend into an excluded directory), and .azure/deployment-plan.md
+# carries the live subscription GUID — so re-including anything under .azure/ means
+# copying the file out and scrubbing it first, never a `!` rule.
+.azure/
+
+# Garmin OAuth tokens. Live credentials for a Garmin Connect account.
+.backup/
+.garminconnect/
+garmin_tokens.json
+*.token.json
+
+# Generic credential shapes, in case a future file picks one of these names.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+secrets.json
+local.settings.json
+
+# ---------------------------------------------------------------------------
+# Personal data. This project reads one individual's health record; keep it out.
+# ---------------------------------------------------------------------------
+docs/body-composition/
+training/
+*.dexa.pdf
+
+# ---------------------------------------------------------------------------
+# Build and tooling
+# ---------------------------------------------------------------------------
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.DS_Store
