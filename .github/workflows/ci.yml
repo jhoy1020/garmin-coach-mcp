@@ -1,0 +1,81 @@
+name: CI
+
+# This repository is public, so the checks that matter most are the ones that stop
+# credentials and personal data reaching it. The pre-commit hook does the same work, but
+# it is per-clone and opt-in; this runs whether or not a contributor installed it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The floor from pyproject and the version the container actually runs.
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # check_secrets.py shells out to git ls-files; a shallow checkout is fine,
+          # but it must be a real repository or the scanner correctly refuses to run.
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Tests
+        run: python -m pytest -q
+
+      - name: Secret and personal-data scan
+        run: python scripts/check_secrets.py
+
+  infra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bicep builds
+        run: |
+          az bicep install
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Builds with --require-hashes against requirements.lock, so a lockfile that has
+      # drifted from pyproject fails here rather than at deploy time.
+      - name: Docker build
+        run: docker build -t garmin-coach-mcp:ci .
+
+      - name: Container refuses an unsafe configuration
+        run: |
+          set -e
+          output=$(docker run --rm \
+            -e GARMIN_COACH_TRANSPORT=http \
+            -e GARMIN_COACH_SECRET=0123456789012345678901234567890123456789 \
+            -e GARMIN_COACH_ACCESS_LOG=1 \
+            garmin-coach-mcp:ci 2>&1 || true)
+          echo "$output"
+          echo "$output" | grep -q "cannot both be set" \
+            || (echo "::error::the access-log/secret guard did not fire" && exit 1)
+
+      - name: Container runs as a non-root user
+        run: |
+          uid=$(docker run --rm --entrypoint id garmin-coach-mcp:ci -u)
+          echo "uid=$uid"
+          [ "$uid" != "0" ] || (echo "::error::image runs as root" && exit 1)

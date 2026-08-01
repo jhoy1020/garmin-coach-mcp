@@ -32,7 +32,7 @@ Azure credit covers it.
 ## 1. Provision and deploy
 
 ```powershell
-azd env new garmin-coach --subscription <subscription-id> --location <azure-region>
+azd env new <environment-name> --subscription <subscription-id> --location <azure-region>
 azd env set MCP_SECRET (python -c "import secrets; print(secrets.token_urlsafe(32))")
 azd up
 ```
@@ -121,9 +121,9 @@ curl -H "Authorization: Bearer $tok" "$(azd env get-value SERVICE_SERVER_URI)/he
 **To allow another person:** assign them to the enterprise app **and** add their object
 ID to `ALLOWED_USER_OIDS`. Both are required; neither alone grants access.
 
-**The client secret expires <date>.** Rotate with
-`az ad app credential reset --id <app-id>`, then `azd env set ENTRA_CLIENT_SECRET <new>`
-and re-paste it into the connector.
+**Client secrets expire.** `python scripts/doctor.py --remote` reads the real
+expiry from Microsoft Graph and warns when it is inside 60 days. Rotate with
+`python scripts/rotate_secrets.py --entra`; no client-side change is needed.
 
 ## Network restriction
 
@@ -150,9 +150,9 @@ If you do want the network restriction back, pass a real value from `infra/main.
 and confirm the connector still works end to end:
 
 ```powershell
-az containerapp ingress access-restriction set -n <app> -g rg-<environment-name> `
+az containerapp ingress access-restriction set -n <app> -g $(azd env get-value AZURE_RESOURCE_GROUP) `
   --rule-name temp --ip-address "$(curl -s https://api.ipify.org)/32" --action Allow
-az containerapp ingress access-restriction remove -n <app> -g rg-<environment-name> --rule-name temp
+az containerapp ingress access-restriction remove -n <app> -g $(azd env get-value AZURE_RESOURCE_GROUP) --rule-name temp
 ```
 
 ## 4b. Add it to Claude

@@ -25,9 +25,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 
 from garmin_coach_mcp import oauth  # noqa: E402
 
-TENANT = "11111111-2222-3333-4444-555555555555"
-CLIENT = "66666666-7777-8888-9999-000000000000"
-OWNER_OID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+# Repeating-digit fixtures, never valid in any tenant.
+TENANT = "11111111-2222-3333-4444-555555555555"  # check-secrets: allow personal
+CLIENT = "66666666-7777-8888-9999-000000000000"  # check-secrets: allow personal
+OWNER_OID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"  # check-secrets: allow personal
 KID = "test-key-1"
 
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)

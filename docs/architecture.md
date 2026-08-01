@@ -1,214 +1,165 @@
-# Deployment Plan — garmin-coach-mcp
+# Architecture
 
-**Status:** Deployed
-**Created:** 2026-07-26
-**Recipe:** AZD (Bicep)
-**Subscription:** Visual Studio Enterprise Subscription (`<your-subscription-id>`)
-**Location:** `<azure-region>` (proposed)
+How this server is put together, and why. Present tense — for the deployment
+walkthrough see [remote-setup.md](remote-setup.md); for failures and their causes see
+[troubleshooting.md](troubleshooting.md).
 
-## Goal
+## What it is
 
-Make the existing local stdio MCP server reachable from a phone as an authenticated
-remote MCP server, so the Claude mobile app can query Garmin data as a custom connector
-mid-workout. The PC must not need to be awake.
+An MCP server exposing Garmin Connect data as tools. Two modes, one codebase:
 
-## 1. Workspace analysis
-
-**Mode: MODIFY.** An existing, working Python package (`garmin_coach_mcp`, ~863 lines)
-with a `pyproject.toml`, a venv, and no container or IaC. Nothing is deleted; the stdio
-path stays intact so Claude Code keeps working exactly as it does today.
-
-## 2. Requirements
-
-| Requirement | Decision |
-|---|---|
-| Reachable when PC is off | Azure-hosted, always available |
-| Cost | Minimal; scale-to-zero. Est. **~$5/mo**, covered by VS Enterprise credits |
-| Traffic | Single user, a handful of requests/day |
-| Auth | Must not be publicly callable — Garmin data + calendar-write tools |
-| Token durability | Garmin OAuth token refreshes must survive restarts |
-| Latency | Cold start acceptable (~10–30 s) in exchange for scale-to-zero |
-
-## 3. Codebase scan
-
-| Item | Finding |
-|---|---|
-| Language | Python ≥3.10 |
-| Framework | `mcp` (FastMCP) ≥1.2.0, `garminconnect` ≥0.2.19 |
-| Entry point | `garmin_coach_mcp.server:main` → `mcp.run()` (stdio) |
-| Tools | 12 total — 9 read-only, 3 state-changing (`create_strength_workout`, `schedule_workout`, `delete_workout`) |
-| State | Garmin OAuth token at `~/.garminconnect/garmin_tokens.json` (2.1 KB), refreshed in place by `garminconnect` |
-| Auth model | None — relies on being a local stdio subprocess |
-
-## 4. Recipe: AZD (Bicep)
-
-**Rationale:** default recipe; single containerized service; `azd up` handles the
-ACR build/push and registry-identity link. No existing IaC or Terraform in the repo.
-
-## 5. Architecture
-
-```
- iPhone ──► claude.ai ──► https://<app>.<region>.azurecontainerapps.io/<secret>/mcp
-                                        │
-                          ┌─────────────▼─────────────┐
-                          │  Container App (min 0)    │
-                          │  FastMCP streamable-http  │──► Garmin Connect
-                          │  system-assigned identity │
-                          └───────┬───────────┬───────┘
-                                  │ AcrPull   │ volume mount
-                             ┌────▼────┐  ┌───▼─────────────────┐
-                             │   ACR   │  │ Azure Files share   │
-                             │ (Basic) │  │ garmin_tokens.json  │
-                             └─────────┘  └─────────────────────┘
-```
-
-| Component | Azure service | Notes |
+| | Local (`stdio`) | Hosted (`http`) |
 |---|---|---|
-| MCP server | Container Apps (Consumption) | 0.25 vCPU / 0.5 Gi, min 0 / max 1, ingress `targetPort 8080` |
-| Image | Container Registry (Basic) | Pulled via system-assigned MI + AcrPull |
-| Token store | Storage account + Azure Files share | Mounted at `/data/garmin`; survives scale-to-zero |
-| Logs | Log Analytics workspace | ACA environment `appLogsConfiguration` |
+| Started by | Claude Code, as a subprocess | Azure Container Apps |
+| Listens on a socket | No | Yes, public HTTPS |
+| Authentication | None needed — nothing is reachable | Microsoft Entra sign-in |
+| Garmin token | `~/.garminconnect` | Azure Files mount at `/data/garmin` |
 
-### Code changes (`garmin_coach_mcp`)
+`GARMIN_COACH_TRANSPORT` selects the mode and **defaults to `stdio`**. That default is
+deliberate: an operator who forgets to set it gets the mode that does not listen, rather
+than an unauthenticated public endpoint.
 
-1. **`server.py`** — `main()` picks transport from `GARMIN_COACH_TRANSPORT`
-   (`stdio` default, `http` for Azure). HTTP mode builds the Starlette app from
-   `mcp.streamable_http_app()`, wraps it in auth middleware, and serves with uvicorn.
-2. **`http_app.py`** (new) — auth middleware + app assembly. Requires **either** a
-   matching secret path prefix **or** `Authorization: Bearer <secret>`. The path form
-   is what goes in the connector UI, since it works with any client that takes a URL.
-3. **`garmin_client.py`** — no change; already honours the `GARMINTOKENS` env var,
-   which will point at the mounted share.
-4. **Read-only guard** — `GARMIN_COACH_READONLY=1` disables the four write tools.
-   Defaults off, since changing workouts from the phone is a stated goal.
+## Modules
 
-### Security posture
-
-- Ingress is public by necessity (claude.ai must reach it) but gated on a 32-byte
-  URL-safe secret stored as a Container Apps secret and never committed.
-- Secret is generated at provision time (`newGuid()`-seeded) and surfaced as an output.
-- ACR anonymous pull disabled; image pulled with managed identity, no admin user.
-- **Known deviation from managed-identity-everywhere:** Azure Files volume mounts on
-  Container Apps require the storage account key, so it is stored as an ACA secret.
-  This is a platform constraint, not a choice.
-- Rotating the secret = one `az containerapp secret set` + re-paste the URL.
-
-### Cost
-
-| Resource | Est. monthly |
+| File | Role |
 |---|---|
-| Container Apps (scale-to-zero, free grant covers this volume) | ~$0 |
-| Container Registry Basic | ~$5 |
-| Storage (Azure Files, <1 GB, transactions negligible) | ~$0.10 |
-| Log Analytics (first 5 GB free) | ~$0 |
-| **Total** | **~$5** |
+| `server.py` | Tool definitions and the entry point. The three write tools are registered late, so `GARMIN_COACH_READONLY` can omit them from the manifest entirely rather than merely refusing them. |
+| `config.py` | Reads the environment once and **refuses to start** on unsafe combinations. It is the only place that sees every setting at once, which is why the cross-setting guards live here rather than at each point of use. |
+| `http_app.py` | `SecretGate` — the ASGI middleware every hosted request passes through. Owns the auth ladder below. |
+| `oauth.py` | Validates Entra-issued access tokens (the direct path). |
+| `oauth_broker.py` | A small OAuth 2.1 authorization server. This is the path real MCP clients use — see below. |
+| `ratelimit.py` | Token buckets for the endpoints a stranger can reach. |
+| `garmin_client.py` | Cached, logged-in `garminconnect` client. |
+| `analysis.py` | Pure functions: parsing, summarising, and clamping model-supplied arguments. |
+| `strength_workout.py` | Builds Garmin's (unofficial) strength-workout JSON. |
 
-## 6. Execution steps
+## Why there is an OAuth broker
 
-| # | Step | Status |
-|---|---|---|
-| 0 | Restructure repo to src-layout (`src/`, `infra/`, `docs/`, `training/`, `tests/`) | Done |
-| 1 | Add HTTP transport + secret gate (`config.py`, `http_app.py`) | Done |
-| 2 | Dockerfile + `.dockerignore` | Done |
-| 3 | `azure.yaml` | Done |
-| 4 | Bicep: `main.bicep` + 5 modules | Done — `az bicep build` clean |
-| 5 | Local verification | Done — see below |
-| 6 | Hand off to **azure-validate** | Done — Validated |
-| 7 | Hand off to **azure-deploy** (`azd up`) | Done |
-| 8 | Upload `garmin_tokens.json` to the file share | Done — 2121 bytes on the share |
-| 9 | Add custom connector on claude.ai; verify from phone | **Yours to do** |
+The MCP specification requires clients to send the RFC 8707 `resource` parameter on
+every authorization and token request. Entra's v2.0 endpoint **rejects** any request
+carrying both `resource` and a v2-style `scope`, with `AADSTS9010010`.
 
-### Local verification results
+So a spec-compliant MCP client and Entra v2 cannot talk to each other directly. No
+configuration on either side fixes it; the same collision breaks Microsoft's own Azure
+DevOps, Dataverse and Power BI MCP servers.
 
-| Check | Result |
-|---|---|
-| `tests/test_http_gate.py` | 8/8 pass |
-| Unauthenticated `/mcp` | 404 (not 401 — no endpoint disclosure) |
-| Wrong / partial secret | 404 |
-| Secret in path, and bearer token | Both accepted; path prefix stripped to `/mcp` |
-| FastMCP session manager under the gate | Starts — confirms wrapping preserves the lifespan |
-| MCP handshake (initialize → tools/list) | 200, 12 tools |
-| `GARMIN_COACH_READONLY=1` | 9 tools; the 3 write tools absent from the manifest |
-| Container: user / port / token dir | non-root `app`, 8080, `/data/garmin` writable |
-| Container with no token mounted | Clean `garmin_not_authenticated`, no crash |
-| Docker HEALTHCHECK | healthy |
-| Image size | 298 MB |
-| stdio path after restructure | Imports clean; transport still defaults to `stdio` |
+`oauth_broker.py` resolves it by sitting in the middle: it speaks full OAuth 2.1 to the
+MCP client — including accepting `resource` — and plain OIDC to Entra, simply not
+forwarding the parameter Entra objects to. Entra still performs the actual
+authentication, so MFA and the single-user assignment are unchanged.
 
-## 7. Validation proof
+Two consequences worth knowing:
 
-| # | Check | Command | Result |
-|---|---|---|---|
-| 1 | azd installed | `azd version` | 1.28.1 (installed this session — was absent) |
-| 2 | Bicep compiles | `az bicep build --file infra/main.bicep` | exit 0, no errors |
-| 3 | azd authentication | `azd config set auth.useAzCliAuth true` → `azd auth login --check-status` | Logged in as you@example.com |
-| 4 | Environment configured | `azd env get-values` | `garmin-coach` / `<azure-region>` / subscription set / `MCP_SECRET` set (43 chars) |
-| 5 | Docker build context | `docker build -t garmin-coach-mcp:local .` | Succeeded, 298 MB |
-| 6 | Container runtime | `docker run` + probes | Healthy; non-root `app`; `/data/garmin` writable |
-| 7 | Secret gate unit tests | `python tests/test_http_gate.py` | 8/8 pass |
-| 8 | MCP handshake over HTTP | initialize → tools/list | 200; 12 tools |
-| 9 | Read-only mode | `GARMIN_COACH_READONLY=1` | 9 tools; write tools absent |
-| 10 | **Provision preview** | `azd provision --preview --no-prompt` | ✅ 6 resources, 26 s, no errors |
+- The tokens your client holds are **minted by this server** and signed with
+  `GARMIN_COACH_BROKER_SECRET`, not by Entra. Rotating that secret signs out every
+  session and invalidates every client registration.
+- `oauth.py`'s direct-Entra path still exists and still needs the `api://<client-id>`
+  identifier URI and the `mcp.access` scope, even though the broker does not use them.
+  Both are configured by `scripts/entra_app.py`.
 
-### Preview output
+## Request path
 
 ```
-Create : Resource group             : rg-<environment-name>
-Create : Container App              : <your-app-name>
-Create : Container Apps Environment : <your-environment>
-Create : Container Registry         : <your-registry>
-Create : Log Analytics workspace    : <your-workspace>
-Create : Storage account            : <your-storage-account>
+             ┌─────────────────────────────────────────────┐
+  client ───►│ Container Apps ingress (public, TLS)         │
+             └────────────────────┬────────────────────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │ SecretGate (ASGI)    │
+                       │  • security headers  │
+                       │  • rate limits       │
+                       │  • auth ladder       │
+                       └────┬────────────┬────┘
+              broker paths  │            │  everything else
+                            ▼            ▼
+                  ┌──────────────┐  ┌──────────────┐
+                  │ oauth_broker │  │ FastMCP app  │
+                  └──────┬───────┘  └──────┬───────┘
+                         ▼                 ▼
+                   Entra (OIDC)      garminconnect ──► Garmin Connect
+                                            │
+                                     /data/garmin (Azure Files)
 ```
 
-Matches the planned architecture exactly — no unintended resources.
+### The auth ladder
 
-### Resolved blocker (kept for the record)
+`SecretGate.__call__` tries credentials in this order, and **the order is a security
+property, not incidental**:
 
-The first three preview attempts failed with `disallowed by Azure ... without
-authenticating through MFA`. Decoding the ARM access token showed `amr: ["pwd"]` —
-password only. The account is a personal Microsoft account (`idp: live.com`), and
-re-running `az login` kept being satisfied silently by SSO from the same cached
-session, so it never produced an MFA claim.
+1. **Broker-issued access token** — local HMAC verification, no I/O. The live path.
+2. **Shared secret in the URL path** — constant-time comparison.
+3. **Shared secret as a bearer token** — constant-time comparison.
+4. **Entra-issued access token** — the only branch that can make a network call.
 
-Fixed by enabling two-step verification on the Microsoft account, then forcing an
-interactive re-auth with `az logout` + `az login --use-device-code`. The resulting
-token carried `amr: ["pwd", "mfa"]` and the preview succeeded immediately.
+Every branch grants identical access, so precedence between them is invisible to a
+client. But step 4 is reachable by anyone who sends an `Authorization` header, and it
+can reach out to Entra's JWKS endpoint. Checking it last means the cheap local
+comparisons answer first and a stranger's bearer cannot make a real caller queue behind
+it. That branch is additionally rate-limited, runs in a worker thread rather than on the
+event loop, and keeps a bounded negative cache of unknown key IDs.
 
-Worth knowing for next time: `az login` reporting success does **not** mean the token
-can manage resources. Decode `amr` to check — it takes a second and is definitive,
-where a provision attempt takes minutes to tell you the same thing.
+A request satisfying none of them gets a bare **404**, not a 401 — a 401 confirms
+"something is here, you just need the right key", which is precisely the hint a scanner
+wants. The exception is when Entra sign-in is configured: the spec requires telling the
+client where to authenticate, so the camouflage is traded for a `WWW-Authenticate`
+challenge. Being *rate-limited* on a gated path also returns 404, so the limiter does
+not become an oracle; on the published broker paths it returns an honest 429.
 
-**Status: Validated.** All 10 checks pass.
+### The shared secret is optional, and off
 
-## Open risks
+Steps 2 and 3 exist for URL-only clients. A configured secret is accepted *in addition
+to* a valid Entra token, so it never adds security — it only adds a second thing that
+can leak, and it is the reason access logging has to stay off (uvicorn writes the full
+request line, including a path-form secret). With Entra working, leave
+`GARMIN_COACH_SECRET` unset; `config.py` refuses the secret-plus-access-log combination
+outright.
 
-- **Garmin's API is unofficial.** A backend change breaks this in the gym, not just at
-  the desk. Accepted, pre-existing.
-- **Token expiry.** If Garmin invalidates the refresh token, re-run
-  `garmin-coach-login` locally and re-upload the file. There is no interactive MFA
-  path inside the container by design.
-- **Connector auth.** If claude.ai's custom-connector flow demands a full OAuth 2.0
-  authorization server rather than accepting a secret URL, that is a follow-up build.
-  The secret-path design is chosen because it works with any URL-only client.
+### Endpoints that answer without credentials
 
-## 8. Deployment outcome
+By necessity — they are how a caller *becomes* authenticated:
 
-Live at `https://<your-app>.<region>.azurecontainerapps.io`
-in `rg-<environment-name>` (<azure-region>).
+`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`,
+`/register`, `/authorize`, `/token`, `/oauth/callback`
 
-Verified against live Garmin data through Azure: `garmin_status` returns connected,
-`get_recovery()` with no arguments returns the correct local day, `list_activities`
-returns real sessions. 12 tools exposed. Unauthenticated requests get 404.
+`/register` is RFC 7591 dynamic client registration and accepts a registration from
+anyone. What stops that being useful is the **redirect-host allowlist**: an
+authorization code can only ever be delivered to a host on the list, so an attacker
+cannot nominate a callback they control. Without it, a stranger could register their own
+callback, send the owner a link to this server's own `/authorize`, and collect a valid
+code for the owner's account — PKCE does not help, because the attacker generated the
+challenge.
 
-### Defects found during deployment
+## Storage
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| All requests 421 Misdirected Request | FastMCP auto-enables DNS-rebinding protection with a localhost-only allowlist; ingress presents the public FQDN | Derive the FQDN in Bicep, pass as `GARMIN_COACH_ALLOWED_HOSTS`; protection stays on |
-| First deploy: `UNAUTHORIZED` pulling from ACR | azd 1.28.1 did not create the registry-identity link the two-phase pattern says it would; `registries` was empty though AcrPull was granted | Declare `registries` explicitly in Bicep |
-| `get_recovery()` empty after ~5pm Pacific | Container runs UTC, so "today" resolved to tomorrow | `TZ` env var (default `America/Los_Angeles`) + `tzdata` in the image |
+The Garmin OAuth token is the crown jewel: a long-lived credential for the account.
+`garminconnect` refreshes it and rewrites the file in place, and a container's own
+filesystem is discarded when the app scales to zero — so it lives on an Azure Files
+share mounted at `/data/garmin`.
 
-Each was caught by testing through the real ingress rather than a port-forward. The
-first two were invisible locally by construction — testing via `127.0.0.1` is exactly
-the case the localhost allowlist permits.
+That share is reachable from any network, and the account key is the only control on it.
+`infra/modules/storage.bicep` states this plainly with the reason: Container Apps mounts
+Azure Files over SMB using an account key and has no managed-identity path, and a
+Consumption-profile environment without VNet integration has no stable outbound IP to
+allowlist. Closing it needs VNet integration; the `allowedIpRules` parameter exists for
+when that happens.
+
+## Deliberate trade-offs
+
+- **Single replica, scale to zero.** Around $5/month, dominated by the registry. It also
+  means rate-limit state and the spent-refresh-token set are per-process and reset on
+  restart — so refresh-token replay is detected only within one container's lifetime.
+  Raising `maxReplicas` above 1 would require a shared store for both.
+- **HS256 for broker tokens.** This server is both the issuer and the only verifier, so
+  a shared signing secret has fewer failure modes than distributing a public key.
+- **Ingress is open to the internet.** An IP allowlist was tried and broke the
+  connector; `allowedClientCidrs` is still there but empty. Authentication protects the
+  data, not the network.
+- **Comments explain *why*.** The density is unusual on purpose: most of the non-obvious
+  decisions here were paid for with a failure, and the comment is the receipt.
+
+## Timezone
+
+Containers default to UTC. Tools that ask Garmin about "today" then resolve to tomorrow
+from late afternoon onward and come back empty. `TZ` is set from
+`GARMIN_COACH_TIMEZONE`, which `scripts/deploy.py` pre-fills from your own machine, and
+`tzdata` is installed in the image because the slim base does not ship it.

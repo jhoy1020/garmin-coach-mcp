@@ -78,24 +78,32 @@ the server is a subprocess Claude Code owns. Hosted mode is opt-in via
 ## Quick start (local)
 
 ```powershell
-cd <repo>
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\garmin-coach-login.exe          # one time, caches a token
-claude mcp add garmin-coach -s user -- <repo>\.venv\Scripts\python.exe -m garmin_coach_mcp.server
+git clone https://github.com/jhoy1020/garmin-coach-mcp.git
+cd garmin-coach-mcp
+.\scripts\setup.ps1
 ```
+
+```bash
+git clone https://github.com/jhoy1020/garmin-coach-mcp.git
+cd garmin-coach-mcp
+./scripts/setup.sh
+```
+
+That creates the virtualenv, installs the package, runs the one-time Garmin
+login, and registers the server with Claude Code using this checkout's own
+path. There is nothing to edit.
 
 Full walkthrough: [docs/local-setup.md](docs/local-setup.md).
 
 ## Quick start (hosted)
 
 ```powershell
-azd env new garmin-coach --subscription <id> --location <azure-region>
-azd env set MCP_SECRET (python -c "import secrets; print(secrets.token_urlsafe(32))")
-azd up
+python scripts/deploy.py
 ```
 
-Then seed the Garmin token onto the file share and add the connector.
+It provisions Azure, registers the Entra application, seeds your Garmin token
+onto the file share, and prints the connector URL. `--help` lists the options,
+including subscription and region.
 Full walkthrough: [docs/remote-setup.md](docs/remote-setup.md).
 
 ## Configuration

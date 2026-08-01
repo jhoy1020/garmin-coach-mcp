@@ -49,10 +49,48 @@ PATTERNS = {
     ),
 }
 
+# Shapes of things that are not credentials but should not be published either. This
+# repository is public, and the failure mode it kept hitting was not a leaked key — it
+# was a developer's home directory, a real resource-group name and a real region baked
+# into copy-paste commands, which are useless to a reader and identifying for the author.
+#
+# Reported separately from PATTERNS so a hit reads as "personal data", not "credential",
+# but still blocking: a warning nobody must act on is a warning nobody acts on.
+PERSONAL_PATTERNS = {
+    "Windows home directory": re.compile(
+        r"(?i)[a-z]:\\users\\(?!<|\{|\$|%|user\b|username\b|you\b|public\b)[a-z0-9._-]+"
+    ),
+    "POSIX home directory": re.compile(
+        r"/(?:home|Users)/(?!<|\$|\{|user\b|username\b|you\b)[a-z][a-z0-9._-]*"
+    ),
+    "absolute path into a checkout": re.compile(r"(?i)[a-z]:\\[^\s\"'<>|]*garmin-coach-mcp"),
+    "resource group name": re.compile(r"\brg-(?!<|\$|\{)[a-z0-9][a-z0-9-]{2,}"),
+    "Azure region in a command": re.compile(
+        r"(?i)(?:--location|--region|\s-l)\s+(?!<|\$|\{)(?:east|west|north|south|central|canada|brazil|uk|france|germany|norway|switzerland|sweden|poland|italy|spain|australia|japan|korea|india|uae|qatar|israel|southafrica)[a-z0-9]*"
+    ),
+    "Container Apps FQDN": re.compile(
+        r"(?<![<\w-])[a-z0-9-]+\.[a-z0-9-]+\.azurecontainerapps\.io"
+    ),
+    "bare GUID": re.compile(
+        r"(?<![<\w-])(?!00000000-)(?!7f951dda-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\w>-])"
+    ),
+    "email address": re.compile(
+        r"(?i)\b(?!noreply@|you@example|user@example|someone@example)[a-z0-9._%+-]+@(?!example\.(?:com|org|net)\b)[a-z0-9.-]+\.[a-z]{2,}"
+    ),
+    "hardcoded credential expiry": re.compile(r"(?i)expir\w*[^.\n]{0,40}\b20\d\d-\d\d-\d\d"),
+}
+
+# Opt out on a single line, in a way that shows up in a diff and demands a reason.
+PERSONAL_PRAGMA = "check-secrets: allow personal"
+
 # Files that legitimately discuss credentials without containing one.
 ALLOWLIST = {
     ".env.example",            # a template of empty keys
     "scripts/check_secrets.py",  # contains the patterns themselves
+    # Contains one deliberate example of every shape the scanner looks for — that is
+    # what it tests. Exempting it is unavoidable; the file is also the reason a change
+    # to any pattern has to stay honest.
+    "tests/test_check_secrets.py",
     ".gitignore",
     # Hardcoded fixtures, never valid anywhere. These tests need literal secret-shaped
     # strings to test against; the values are meaningless outside the test process.
@@ -113,6 +151,19 @@ def main() -> int:
             if match:
                 line = text[: match.start()].count("\n") + 1
                 problems.append(f"{f}:{line}: looks like a {label}")
+
+        # Personal data is checked per line so a single justified exception doesn't
+        # require exempting the whole file.
+        for lineno, line_text in enumerate(text.splitlines(), start=1):
+            if PERSONAL_PRAGMA in line_text:
+                continue
+            for label, pattern in PERSONAL_PATTERNS.items():
+                match = pattern.search(line_text)
+                if match:
+                    problems.append(
+                        f"{f}:{lineno}: possible personal data "
+                        f"({label}): {match.group(0)[:60]}"
+                    )
 
     if problems:
         print("Refusing to proceed — possible credentials found:\n", file=sys.stderr)

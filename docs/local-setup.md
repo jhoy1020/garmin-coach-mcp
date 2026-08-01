@@ -31,7 +31,7 @@ In this Claude Code prompt, type the following and press Enter (the leading `!` 
 as a command so your password goes straight to Garmin, not through the chat):
 
 ```
-!<repo>\.venv\Scripts\garmin-coach-login.exe
+!python scripts/setup_local.py
 ```
 
 You'll be asked for:
@@ -40,7 +40,7 @@ You'll be asked for:
 3. **MFA / 2FA code** — only if your Garmin account has two-factor turned on
 
 On success you'll see `[OK] Logged in as <your name>.` A login token is now saved at
-`C:\Users\<user>\.garminconnect`. You won't need to do this again unless it expires
+`~/.garminconnect` in your home directory. You won't need to do this again unless it expires
 (then just re-run the same command).
 
 ---
@@ -82,7 +82,7 @@ Now talk to Claude normally. It will call the right tool for you. Examples:
 
 | I want to… | Do this |
 |------------|---------|
-| Log in / fix an expired login | `!<repo>\.venv\Scripts\garmin-coach-login.exe` |
+| Log in / fix an expired login | `!python scripts/setup_local.py` |
 | Check it's connected | `!claude mcp list` |
 | Use it | Just ask Claude a Garmin question |
 | See available tools in a session | type `/mcp` |
@@ -95,7 +95,7 @@ Now talk to Claude normally. It will call the right tool for you. Examples:
   command in Step 1.
 - **`garmin-coach` not in `claude mcp list`** → re-add it:
   ```
-  !claude mcp add garmin-coach -s user -- <repo>\.venv\Scripts\python.exe -m garmin_coach_mcp.server
+  !python scripts/setup_local.py --force
   ```
 - **Strength tools return nothing** → the workout must be logged as a *Strength*
   activity **with weights** on your watch for the data to exist.
