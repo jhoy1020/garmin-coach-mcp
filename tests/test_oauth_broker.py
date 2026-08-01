@@ -296,6 +296,240 @@ def test_allowlist_env_override() -> None:
             os.environ["GARMIN_COACH_ALLOWED_REDIRECT_HOSTS"] = old
 
 
+# ------------------------------------------------------- authorization-code grant
+def _complete_authorize(broker, *, scope_param=None, resource=None):
+    """Drive /authorize then the Entra callback, returning the issued code + client_id."""
+    import json as _json
+    from urllib.parse import parse_qs, urlparse
+
+    client_id = _json.loads(_register(broker, "https://claude.ai/cb").body)["client_id"]
+    verifier = "verifier-abc123"
+    challenge = oauth_broker._b64url(
+        __import__("hashlib").sha256(verifier.encode()).digest()
+    )
+    params = {
+        "client_id": client_id,
+        "redirect_uri": "https://claude.ai/cb",
+        "response_type": "code",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": "st",
+    }
+    if scope_param is not None:
+        params["scope"] = scope_param
+    if resource is not None:
+        params["resource"] = resource
+
+    resp = broker.authorize(_request(params))
+    assert resp.status_code == 302, resp.body
+    handle = parse_qs(urlparse(resp.headers["location"]).query)["state"][0]
+
+    pending = broker._pending.pop(handle)
+    code = __import__("secrets").token_urlsafe(32)
+    broker._codes[code] = oauth_broker.IssuedCode(
+        client_id=pending.client_id,
+        redirect_uri=pending.redirect_uri,
+        code_challenge=pending.code_challenge,
+        code_challenge_method=pending.code_challenge_method,
+        user_oid=OWNER_OID,
+        resource=pending.resource,
+        scope=pending.scope,
+    )
+    return code, client_id, verifier
+
+
+def _request(params: dict):
+    """A minimal Starlette Request carrying only a query string."""
+    from urllib.parse import urlencode
+
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/authorize",
+            "headers": [],
+            "query_string": urlencode(params).encode(),
+        }
+    )
+
+
+def test_authorize_rejects_unknown_client_and_unregistered_redirect() -> None:
+    broker = _broker()
+    assert broker.authorize(_request({"client_id": "nope", "redirect_uri": "https://claude.ai/cb"})).status_code == 400
+    import json as _json
+
+    cid = _json.loads(_register(broker, "https://claude.ai/cb").body)["client_id"]
+    resp = broker.authorize(_request({"client_id": cid, "redirect_uri": "https://claude.ai/other"}))
+    assert resp.status_code == 400
+
+
+def test_authorize_requires_s256_pkce() -> None:
+    import json as _json
+
+    broker = _broker()
+    cid = _json.loads(_register(broker, "https://claude.ai/cb").body)["client_id"]
+    for method, challenge in (("plain", "abc"), ("S256", "")):
+        resp = broker.authorize(_request({
+            "client_id": cid, "redirect_uri": "https://claude.ai/cb", "response_type": "code",
+            "code_challenge": challenge, "code_challenge_method": method, "state": "s",
+        }))
+        assert resp.status_code == 302
+        assert "invalid_request" in resp.headers["location"]
+
+
+def test_authorize_accepts_the_endpoint_uri_as_resource() -> None:
+    """The live-compat case: MCP clients send `resource` WITH a path.
+
+    Tightening `_same_origin` into an equality check would reject every real sign-in,
+    so this test exists to make that mistake fail loudly here rather than in production.
+    """
+    broker = _broker()
+    code, _, _ = _complete_authorize(broker, resource=f"{PUBLIC_URL}/mcp")
+    assert broker._codes[code].resource == f"{PUBLIC_URL}/mcp"
+
+
+def test_authorize_rejects_a_foreign_resource() -> None:
+    import json as _json
+
+    broker = _broker()
+    cid = _json.loads(_register(broker, "https://claude.ai/cb").body)["client_id"]
+    resp = broker.authorize(_request({
+        "client_id": cid, "redirect_uri": "https://claude.ai/cb", "response_type": "code",
+        "code_challenge": "x" * 43, "code_challenge_method": "S256",
+        "resource": "https://attacker.example/mcp",
+    }))
+    assert resp.status_code == 302
+    assert "invalid_target" in resp.headers["location"]
+
+
+def test_code_exchange_requires_the_matching_client_id() -> None:
+    """RFC 6749 §4.1.3. The field was stored and never read before this."""
+    broker = _broker()
+    code, client_id, verifier = _complete_authorize(broker)
+
+    missing = broker.token(_Form(
+        grant_type="authorization_code", code=code,
+        redirect_uri="https://claude.ai/cb", code_verifier=verifier,
+    ))
+    assert missing.status_code == 400
+
+    code, client_id, verifier = _complete_authorize(broker)
+    wrong = broker.token(_Form(
+        grant_type="authorization_code", code=code, client_id="some-other-client",
+        redirect_uri="https://claude.ai/cb", code_verifier=verifier,
+    ))
+    assert wrong.status_code == 400
+
+
+def test_code_exchange_happy_path() -> None:
+    import json as _json
+
+    broker = _broker()
+    code, client_id, verifier = _complete_authorize(broker, resource=f"{PUBLIC_URL}/mcp")
+    resp = broker.token(_Form(
+        grant_type="authorization_code", code=code, client_id=client_id,
+        redirect_uri="https://claude.ai/cb", code_verifier=verifier,
+    ))
+    assert resp.status_code == 200
+    body = _json.loads(resp.body)
+    claims = jwt.decode(body["access_token"], SIGNING_SECRET, algorithms=["HS256"],
+                        audience=f"{PUBLIC_URL}/mcp", issuer=PUBLIC_URL)
+    assert claims["scope"] == "mcp.access"
+    assert broker.validate_access_token(body["access_token"]) is not None
+
+
+def test_code_is_single_use_and_pkce_is_enforced() -> None:
+    broker = _broker()
+    code, client_id, verifier = _complete_authorize(broker)
+    args = dict(grant_type="authorization_code", code=code, client_id=client_id,
+                redirect_uri="https://claude.ai/cb")
+    assert broker.token(_Form(**args, code_verifier="wrong-verifier")).status_code == 400
+    # A failed PKCE check still consumed the code — it is popped on lookup.
+    assert broker.token(_Form(**args, code_verifier=verifier)).status_code == 400
+
+
+def test_requested_scope_is_narrowed_not_honoured() -> None:
+    import json as _json
+
+    broker = _broker()
+    code, client_id, verifier = _complete_authorize(broker, scope_param="admin openid mcp.access")
+    resp = broker.token(_Form(
+        grant_type="authorization_code", code=code, client_id=client_id,
+        redirect_uri="https://claude.ai/cb", code_verifier=verifier,
+    ))
+    body = _json.loads(resp.body)
+    assert body["scope"] == "mcp.access", "a caller must not be able to widen its own grant"
+
+
+def test_access_token_with_an_unsupported_scope_is_rejected() -> None:
+    broker = _broker()
+    assert broker.validate_access_token(_access_token(broker, scope="admin")) is None
+    # Empty scope is the documented legacy allowance.
+    assert broker.validate_access_token(_access_token(broker, scope="")) is not None
+
+
+# ------------------------------------------------------------------- body limits
+def test_oversized_bodies_are_refused() -> None:
+    import asyncio
+
+    broker = _broker()
+    big = b"x" * (oauth_broker.MAX_REQUEST_BODY_BYTES + 1)
+
+    async def _post(path: str, body: bytes, declare: bool) -> int:
+        sent: list[dict] = []
+        headers = [(b"content-type", b"application/json")]
+        if declare:
+            headers.append((b"content-length", str(len(body)).encode()))
+        scope = {"type": "http", "method": "POST", "path": path,
+                 "headers": headers, "query_string": b""}
+        state = {"done": False}
+
+        async def receive():
+            if state["done"]:
+                return {"type": "http.disconnect"}
+            state["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(msg):
+            sent.append(msg)
+
+        await oauth_broker.dispatch(broker, path, scope, receive, send)
+        return sent[0]["status"]
+
+    assert asyncio.run(_post("/register", big, declare=True)) == 413
+    assert asyncio.run(_post("/register", big, declare=False)) == 413, "chunked must also be capped"
+    assert asyncio.run(_post("/token", big, declare=True)) == 413
+
+
+# ------------------------------------------------------------------- more limits
+def test_issued_codes_are_bounded() -> None:
+    broker = _broker()
+    for i in range(oauth_broker.MAX_ISSUED_CODES * 3):
+        broker._codes[f"code-{i}"] = oauth_broker.IssuedCode(
+            client_id="c", redirect_uri="https://claude.ai/cb", code_challenge="x",
+            code_challenge_method="S256", user_oid=OWNER_OID, resource=PUBLIC_URL,
+            scope="mcp.access",
+        )
+        broker._sweep()
+    assert len(broker._codes) <= oauth_broker.MAX_ISSUED_CODES
+
+
+def test_spent_jtis_are_bounded_and_evict_soonest_expiry_first() -> None:
+    """Eviction order is the security property: dropping a jti re-enables its replay."""
+    broker = _broker()
+    now = time.time()
+    for i in range(oauth_broker.MAX_SPENT_REFRESH_JTIS + 500):
+        # Later index == later expiry, all still in the future.
+        broker._spent_refresh_jtis[f"jti-{i}"] = now + 1000 + i
+    broker._sweep()
+    assert len(broker._spent_refresh_jtis) <= oauth_broker.MAX_SPENT_REFRESH_JTIS
+    # The survivors must be the longest-lived entries.
+    assert "jti-0" not in broker._spent_refresh_jtis
+    assert f"jti-{oauth_broker.MAX_SPENT_REFRESH_JTIS + 499}" in broker._spent_refresh_jtis
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

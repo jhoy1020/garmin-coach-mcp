@@ -13,6 +13,7 @@ Runs over stdio by default; set GARMIN_COACH_TRANSPORT=http for the hosted deplo
 from __future__ import annotations
 
 import datetime as _dt
+import logging
 import sys
 from typing import Any
 
@@ -22,6 +23,8 @@ from mcp.server.fastmcp import FastMCP
 from . import analysis, config, http_app
 from .garmin_client import GarminAuthError, get_client
 from .strength_workout import build_strength_workout
+
+logger = logging.getLogger(__name__)
 
 # Transport security has to be decided at construction time, so it is read from the
 # environment here rather than from load_settings() in main(). Unset locally, which
@@ -52,7 +55,21 @@ def _days_ago(days: int) -> str:
 
 
 def _auth_error(exc: GarminAuthError) -> dict[str, Any]:
+    # GarminAuthError is already written for a remote reader — garmin_client keeps
+    # paths and upstream text out of it — so this one is safe to pass through.
     return {"error": "garmin_not_authenticated", "message": str(exc)}
+
+
+def _tool_error(code: str, message: str, exc: Exception) -> dict[str, Any]:
+    """Log the real failure; return something safe to hand a remote caller.
+
+    garminconnect raises exceptions whose text can carry request URLs, tokens and
+    whole response bodies. The exception *class* is the part that is actually useful
+    for diagnosis — "GarminConnectTooManyRequestsError" vs "ConnectionError" — so
+    that is what crosses the boundary.
+    """
+    logger.exception("%s", code)
+    return {"error": code, "message": message, "detail": type(exc).__name__}
 
 
 def _summarize_activity(a: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +120,7 @@ def list_activities(limit: int = 10, activity_type: str | None = None) -> Any:
     except GarminAuthError as exc:
         return _auth_error(exc)
 
+    limit = analysis.clamp_limit(limit, analysis.MAX_ACTIVITY_LIMIT)
     acts = client.get_activities(0, limit, activity_type)
     if isinstance(acts, dict):
         acts = acts.get("activities") or acts.get("activityList") or []
@@ -390,7 +408,7 @@ def create_strength_workout(
     try:
         created = client.upload_workout(payload)
     except Exception as exc:  # noqa: BLE001
-        return {"error": "upload_failed", "message": str(exc)}
+        return _tool_error("upload_failed", "Garmin rejected the workout upload.", exc)
 
     workout_id = created.get("workoutId") if isinstance(created, dict) else None
     out: dict[str, Any] = {
@@ -405,7 +423,9 @@ def create_strength_workout(
             client.schedule_workout(workout_id, schedule_date)
             out["scheduled_for"] = schedule_date
         except Exception as exc:  # noqa: BLE001
-            out["schedule_error"] = str(exc)
+            out["schedule_error"] = _tool_error(
+                "schedule_error", "Workout created, but scheduling failed.", exc
+            )["message"]
 
     return out
 
@@ -425,7 +445,7 @@ def schedule_workout(workout_id: str, date: str) -> Any:
     try:
         client.schedule_workout(workout_id, date)
     except Exception as exc:  # noqa: BLE001
-        return {"error": "schedule_failed", "message": str(exc)}
+        return _tool_error("schedule_failed", "Garmin rejected the schedule request.", exc)
     return {"scheduled": True, "workout_id": workout_id, "date": date}
 
 
@@ -440,6 +460,7 @@ def list_workouts(limit: int = 20) -> Any:
         client = get_client()
     except GarminAuthError as exc:
         return _auth_error(exc)
+    limit = analysis.clamp_limit(limit, analysis.MAX_WORKOUT_LIMIT)
     workouts = client.get_workouts(0, limit) or []
     return [
         {
@@ -466,7 +487,7 @@ def delete_workout(workout_id: str) -> Any:
     try:
         client.delete_workout(workout_id)
     except Exception as exc:  # noqa: BLE001
-        return {"error": "delete_failed", "message": str(exc)}
+        return _tool_error("delete_failed", "Garmin rejected the delete request.", exc)
     return {"deleted": True, "workout_id": workout_id}
 
 
@@ -500,6 +521,7 @@ def main() -> None:
             secret=settings.secret,
             oauth_config=settings.oauth,
             broker=broker,
+            access_log=settings.access_log,
         )
     else:
         mcp.run()

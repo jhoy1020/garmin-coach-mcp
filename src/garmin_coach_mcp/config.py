@@ -13,10 +13,15 @@ safe, non-listening mode rather than an unauthenticated public endpoint.
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
+import urllib.parse
 from dataclasses import dataclass
 
 from . import oauth as oauth_mod
+
+logger = logging.getLogger(__name__)
 
 STDIO = "stdio"
 HTTP = "http"
@@ -44,6 +49,7 @@ class Settings:
     port: int
     secret: str
     readonly: bool
+    access_log: bool
     oauth: "oauth_mod.OAuthConfig | None"
 
     @property
@@ -60,6 +66,7 @@ def load_settings() -> Settings:
         )
 
     secret = (os.getenv("GARMIN_COACH_SECRET") or "").strip()
+    access_log = _flag("GARMIN_COACH_ACCESS_LOG")
     oauth_cfg = _load_oauth()
 
     if transport == HTTP:
@@ -75,6 +82,17 @@ def load_settings() -> Settings:
             raise ConfigError(
                 f"GARMIN_COACH_SECRET must be at least {MIN_SECRET_LEN} characters "
                 f"(got {len(secret)}). Leave it unset to rely on Entra sign-in alone."
+            )
+        if access_log and secret:
+            # These two are individually reasonable and jointly a credential leak, so
+            # the refusal has to live here — the only place that sees both.
+            raise ConfigError(
+                "GARMIN_COACH_ACCESS_LOG and GARMIN_COACH_SECRET cannot both be set. "
+                "The secret may travel in the request path (https://host/<secret>/mcp) "
+                "and uvicorn's access log writes the full request line to stdout, from "
+                "where Container Apps ships it to Log Analytics in plaintext — readable "
+                "with far weaker permissions than the secret itself needs. Turn off "
+                "access logging, or unset the secret and rely on Entra sign-in alone."
             )
 
     try:
@@ -92,6 +110,7 @@ def load_settings() -> Settings:
         # Read-only mode hides the three tools that change state on Garmin's side.
         # Off by default — editing workouts from the phone is a supported workflow.
         readonly=_flag("GARMIN_COACH_READONLY"),
+        access_log=access_log,
         oauth=oauth_cfg,
     )
 
@@ -123,6 +142,26 @@ def _load_oauth() -> "oauth_mod.OAuthConfig | None":
         raise ConfigError(
             "GARMIN_COACH_ALLOWED_OIDS is set but contains no object IDs. An empty "
             "allowlist would accept any user your tenant issues a token to."
+        )
+
+    # This value becomes the issuer, the audience every token is bound to, and the URL
+    # published in our discovery document. Getting it wrong is not a cosmetic error.
+    parsed = urllib.parse.urlparse(public_url)
+    loopback = (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+    if not parsed.hostname:
+        raise ConfigError(
+            f"GARMIN_COACH_PUBLIC_URL must be an absolute URL, got {public_url!r}."
+        )
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ConfigError(
+            "GARMIN_COACH_PUBLIC_URL must use https (http is accepted only for "
+            f"localhost during development), got {public_url!r}. Tokens are bound to "
+            "this origin and clients are sent here to sign in."
+        )
+    if parsed.query or parsed.fragment:
+        raise ConfigError(
+            "GARMIN_COACH_PUBLIC_URL must not carry a query string or fragment, got "
+            f"{public_url!r}. Only the scheme, host and port are significant."
         )
 
     return oauth_mod.OAuthConfig(
@@ -157,6 +196,26 @@ def load_broker(settings: "Settings"):
         )
 
     from .oauth_broker import Broker, load_allowed_redirect_hosts
+
+    redirect_hosts = load_allowed_redirect_hosts()
+    if "*" in redirect_hosts and not _flag("GARMIN_COACH_ALLOW_ANY_REDIRECT_HOST"):
+        raise ConfigError(
+            "GARMIN_COACH_ALLOWED_REDIRECT_HOSTS='*' accepts any redirect target, "
+            "which restores RFC 7591's open registration behaviour: a stranger can "
+            "register their own callback, send you a link to this server's /authorize, "
+            "and collect an authorization code for your account. PKCE does not help — "
+            "they generated the challenge. If you genuinely need this, set "
+            "GARMIN_COACH_ALLOW_ANY_REDIRECT_HOST=1 as well."
+        )
+    if "*" in redirect_hosts:
+        message = (
+            "SECURITY: redirect-host allowlist disabled; any host may be handed an "
+            "authorization code for your account."
+        )
+        logger.warning(message)
+        # Also to stderr: logging may not be configured yet at startup, and this is the
+        # one warning that must not be missable.
+        print(f"WARNING: {message}", file=sys.stderr)
 
     return Broker(
         public_url=settings.oauth.resource_url,

@@ -148,6 +148,162 @@ def test_security_headers_are_present() -> None:
             assert response.headers["referrer-policy"] == "no-referrer"
 
 
+class _ExplodingValidator:
+    """A validator that must never be reached."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def validate(self, token):
+        self.calls += 1
+        raise AssertionError("Entra validation must not run for a locally-verifiable credential")
+
+
+def test_local_credentials_are_checked_before_entra() -> None:
+    """Ordering in the auth ladder is a security property, not a style choice.
+
+    The Entra branch is the only one that can touch the network, and it is reachable by
+    anyone who sends an Authorization header. If it ran first, a stranger's bearer would
+    buy a JWKS lookup on every request while a legitimate caller waited behind it.
+    """
+    stub = _StubMCP()
+    gate = http_app.build_app(stub, SECRET)
+    exploding = _ExplodingValidator()
+    gate._validator = exploding
+    gate._oauth = object()  # enough to mark oauth "configured" for the deny path
+
+    client = TestClient(gate)
+    with client:
+        assert client.get(f"/{SECRET}/mcp").status_code == 200
+        assert client.get("/mcp", headers={"Authorization": f"Bearer {SECRET}"}).status_code == 200
+    assert exploding.calls == 0
+    assert stub.reached == ["/mcp", "/mcp"]
+
+
+def test_entra_validation_does_not_block_the_event_loop() -> None:
+    """A slow token check must not stall unrelated requests.
+
+    `TokenValidator.validate` does blocking network I/O; run inline it would serialise
+    every request on the single replica, which is the whole denial-of-service concern.
+    """
+    import asyncio
+    import time as _time
+
+    import httpx
+
+    stub = _StubMCP()
+    gate = http_app.build_app(stub, SECRET)
+
+    # Four concurrent slow validations. Off the loop they overlap and the batch costs
+    # about one sleep; on the loop they serialise and it costs four.
+    #
+    # Measuring one slow request against one fast one does NOT work here: the stall
+    # happens while the test is still setting up, so the clock starts after it is over
+    # and a blocking implementation looks identical to a threadpooled one.
+    concurrent = 4
+    delay = 0.25
+
+    async def _exercise() -> float:
+        transport = httpx.ASGITransport(app=gate)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as ac:
+            started = _time.monotonic()
+            await asyncio.gather(*(
+                ac.get("/mcp", headers={"Authorization": f"Bearer unknown-{i}"})
+                for i in range(concurrent)
+            ))
+            return _time.monotonic() - started
+
+    class _SlowN:
+        def validate(self, token):
+            _time.sleep(delay)
+            from garmin_coach_mcp.oauth import TokenError
+
+            raise TokenError("nope")
+
+    gate._validator = _SlowN()
+    elapsed = asyncio.run(_exercise())
+    assert elapsed < delay * (concurrent - 1), (
+        f"validations serialised on the event loop ({elapsed:.2f}s for {concurrent} "
+        f"x {delay}s; concurrent should be ~{delay:.2f}s)"
+    )
+
+
+def test_rate_limited_broker_paths_return_429() -> None:
+    """Broker endpoints are advertised in our own discovery document.
+
+    There is no camouflage to protect there, so a plain 429 with Retry-After is the
+    honest and useful answer.
+    """
+    from garmin_coach_mcp import oauth_broker
+
+    broker = oauth_broker.Broker(
+        public_url="https://coach.example.com",
+        tenant_id="t",
+        entra_client_id="c",
+        entra_client_secret="s",
+        allowed_oids=frozenset({"oid"}),
+        signing_secret="x" * 40,
+    )
+    gate = http_app.build_app(_StubMCP(), SECRET, broker=broker)
+    client = TestClient(gate)
+    with client:
+        codes = {
+            client.get("/.well-known/oauth-authorization-server").status_code
+            for _ in range(400)
+        }
+    assert 429 in codes, "the broker paths must eventually rate-limit"
+    assert 200 in codes, "and must serve normally before the limit"
+
+
+def test_rate_limited_entra_branch_still_returns_404_not_429() -> None:
+    """Being over the limit must not become an oracle.
+
+    A 429 on the gated paths would confirm to a scanner that something is listening —
+    the exact signal the bare 404 exists to withhold.
+    """
+    gate = http_app.build_app(_StubMCP(), SECRET)
+
+    class _AlwaysInvalid:
+        def validate(self, token):
+            from garmin_coach_mcp.oauth import TokenError
+
+            raise TokenError("no")
+
+    gate._validator = _AlwaysInvalid()
+    client = TestClient(gate)
+    with client:
+        codes = {
+            client.get("/mcp", headers={"Authorization": f"Bearer junk-{i}"}).status_code
+            for i in range(120)
+        }
+    assert codes == {404}, f"expected only 404s, got {sorted(codes)}"
+
+
+def test_security_headers_survive_a_429() -> None:
+    from garmin_coach_mcp import oauth_broker
+
+    broker = oauth_broker.Broker(
+        public_url="https://coach.example.com",
+        tenant_id="t",
+        entra_client_id="c",
+        entra_client_secret="s",
+        allowed_oids=frozenset({"oid"}),
+        signing_secret="x" * 40,
+    )
+    gate = http_app.build_app(_StubMCP(), SECRET, broker=broker)
+    client = TestClient(gate)
+    with client:
+        last = None
+        for _ in range(400):
+            last = client.get("/.well-known/oauth-authorization-server")
+            if last.status_code == 429:
+                break
+    assert last is not None and last.status_code == 429
+    assert last.headers["x-content-type-options"] == "nosniff"
+    assert last.headers["referrer-policy"] == "no-referrer"
+    assert last.headers["retry-after"] == "1"
+
+
 def test_http_transport_requires_a_secret() -> None:
     env = {"GARMIN_COACH_TRANSPORT": "http"}
     old = {k: os.environ.get(k) for k in ("GARMIN_COACH_TRANSPORT", "GARMIN_COACH_SECRET")}

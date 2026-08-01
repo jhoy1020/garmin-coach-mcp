@@ -35,8 +35,17 @@ PATTERNS = {
     "Azure storage key": re.compile(r"\b[A-Za-z0-9+/]{86}=="),
     "connection string": re.compile(r"AccountKey=[A-Za-z0-9+/=]{20,}"),
     "private key block": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    # Matches both a quoted assignment and a bare `.env`-style one. The unquoted form
+    # is the shape this project's own secrets take (GARMIN_COACH_SECRET=<43 chars>),
+    # and the previous pattern required quotes, so it could never have caught them.
+    #
+    # The leading `^.*?` rather than `\b` before the keyword is deliberate: it lets
+    # GARMIN_COACH_SECRET= match while leaving `secretRef: 'entra-client-secret'` in
+    # the Bicep alone. The unquoted branch needs both a 20-char floor and the
+    # end-of-line anchor, or it fires on ordinary config lines.
     "assigned secret": re.compile(
-        r"(?i)\b(secret|password|passwd|token|api[_-]?key)\s*[:=]\s*['\"][^'\"\s${}<]{16,}['\"]"
+        r"(?im)^.*?(secret|password|passwd|token|api[_-]?key)\s*[:=]\s*"
+        r"(?:['\"][^'\"\s${}<>]{16,}['\"]|[A-Za-z0-9+/=_~.-]{20,})\s*$"
     ),
 }
 
@@ -45,18 +54,40 @@ ALLOWLIST = {
     ".env.example",            # a template of empty keys
     "scripts/check_secrets.py",  # contains the patterns themselves
     ".gitignore",
-    # A hardcoded fixture, never valid anywhere. The gate tests need a literal
-    # secret to test against; the value is meaningless outside the test process.
+    # Hardcoded fixtures, never valid anywhere. These tests need literal secret-shaped
+    # strings to test against; the values are meaningless outside the test process.
+    # Listed individually rather than allowlisting `tests/` wholesale, so a new test
+    # file carrying a real credential is still caught.
     "tests/test_http_gate.py",
+    "tests/test_oauth_broker.py",
+    "tests/test_config_guards.py",
 }
 
 
 def tracked_files() -> list[str]:
-    out = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-        capture_output=True, text=True, check=False,
-    )
-    return [f for f in out.stdout.split("\n") if f.strip()]
+    """List files to scan, or exit non-zero.
+
+    Fails closed on purpose. Previously the return code was ignored, so running outside
+    a git repository — or with git missing — printed "checked 0 files, no credentials
+    found" and exited 0. As a pre-commit hook that is worse than having no hook: it
+    reports success it did not earn. A scanner that cannot enumerate its inputs has not
+    found nothing; it has found out nothing.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError as exc:
+        raise SystemExit(f"check_secrets: could not run git: {exc}")
+    if out.returncode != 0:
+        raise SystemExit(
+            f"check_secrets: git failed ({out.returncode}): {out.stderr.strip()}"
+        )
+    files = [f for f in out.stdout.split("\n") if f.strip()]
+    if not files:
+        raise SystemExit("check_secrets: git listed no files — refusing to pass vacuously")
+    return files
 
 
 def main() -> int:

@@ -93,20 +93,27 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         allowInsecure: false
         ipSecurityRestrictions: allowedClientCidrs
       }
-      secrets: [
-        {
-          name: 'mcp-secret'
-          value: mcpSecret
-        }
-        {
-          name: 'entra-client-secret'
-          value: entraClientSecret
-        }
-        {
-          name: 'broker-secret'
-          value: brokerSecret
-        }
-      ]
+      // The shared secret is omitted entirely when unset rather than declared empty:
+      // Container Apps rejects a secret with an empty value, and an absent secret is
+      // also what makes the matching env entry below droppable.
+      secrets: concat(
+        empty(mcpSecret) ? [] : [
+          {
+            name: 'mcp-secret'
+            value: mcpSecret
+          }
+        ],
+        [
+          {
+            name: 'entra-client-secret'
+            value: entraClientSecret
+          }
+          {
+            name: 'broker-secret'
+            value: brokerSecret
+          }
+        ]
+      )
       // azd is documented as configuring this link itself during `azd deploy`, but on
       // azd 1.28.1 it did not, and the first deploy failed with an UNAUTHORIZED pull
       // from ACR. Declaring it here makes a from-scratch `azd up` reproducible.
@@ -131,7 +138,17 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             cpu: json('0.25')
             memory: '0.5Gi'
           }
-          env: [
+          env: concat(
+            // Only present when a shared secret is configured. Referencing a secretRef
+            // that no longer exists is a deployment error, so this entry and the secret
+            // above have to appear and disappear together.
+            empty(mcpSecret) ? [] : [
+              {
+                name: 'GARMIN_COACH_SECRET'
+                secretRef: 'mcp-secret'
+              }
+            ],
+            [
             {
               name: 'GARMIN_COACH_TRANSPORT'
               value: 'http'
@@ -139,10 +156,6 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'GARMIN_COACH_PORT'
               value: string(targetPort)
-            }
-            {
-              name: 'GARMIN_COACH_SECRET'
-              secretRef: 'mcp-secret'
             }
             {
               name: 'GARMIN_COACH_READONLY'
@@ -199,11 +212,16 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               secretRef: 'broker-secret'
             }
             {
-              // Request logging. Only safe while no credential travels in the URL.
+              // Request logging. uvicorn writes the full request line, so this is only
+              // safe while no credential travels in the URL — which is why the app
+              // refuses to start with both this and a shared secret set. Forcing it off
+              // whenever a secret exists keeps a stray `azd env set` from turning a
+              // config error into a crash-loop.
               name: 'GARMIN_COACH_ACCESS_LOG'
-              value: accessLog ? '1' : '0'
+              value: (accessLog && empty(mcpSecret)) ? '1' : '0'
             }
-          ]
+            ]
+          )
           volumeMounts: [
             {
               volumeName: 'garmin-tokens'

@@ -17,9 +17,18 @@ param environmentName string
 param location string
 
 @secure()
-@minLength(32)
-@description('Shared secret the server requires on every request, in the URL path or as a bearer token. Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"')
-param mcpSecret string
+@description('''
+Optional shared secret accepted on every request, in the URL path or as a bearer token.
+
+Leave empty once Entra sign-in works — that is the recommended posture. A configured
+secret is accepted *in addition to* a valid Entra token, so it never adds security, it
+only adds a second thing that can leak. It is also the reason access logging has to stay
+off: the path form puts the secret in the request line, and uvicorn logs that verbatim.
+
+Length is validated in config.py rather than here, because a @minLength decorator cannot
+be made conditional and would forbid the empty value that disables this route.
+''')
+param mcpSecret string = ''
 
 @description('Hide the three workout-writing tools. Off by default so workouts can be edited from the phone.')
 param readOnly bool = false

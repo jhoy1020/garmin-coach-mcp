@@ -7,14 +7,41 @@ dist/
 
 # Never let a Garmin token reach an image layer — it is seeded into the Azure Files
 # mount at deploy time instead.
+#
+# Note the trailing-slash entries below: unlike .gitignore, a Docker pattern without a
+# slash does NOT match nested paths, so `garmin_tokens.json` alone would miss
+# `.backup/garmin_tokens.json`. That file is real and lives in the working tree.
 .garminconnect/
+.backup/
 garmin_tokens.json
+**/garmin_tokens.json
+
+# Credentials of any other shape. The Dockerfile only COPYs four things, so none of
+# this reaches an image today — but the build context is uploaded whole when azd builds
+# remotely in ACR, and a future `COPY . .` would turn this list into the only defence.
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+secrets.json
+local.settings.json
 
 # Not part of the runtime image.
 .azure/
 .git/
+.github/
+.githooks/
 .gitignore
+.claude/
 infra/
 docs/
+scripts/
+tests/
 training/
 azure.yaml
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/

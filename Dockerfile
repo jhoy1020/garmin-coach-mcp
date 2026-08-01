@@ -17,11 +17,21 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Dependency-bearing metadata first so an edit to src/ doesn't invalidate the
-# pip layer. README.md is required because pyproject points `readme` at it.
+# Dependencies from the lockfile, in their own layer: the lock changes far less often
+# than src/, so this stays cached across ordinary code edits.
+#
+# --require-hashes makes every package hash-verified, and turns an unpinned or drifted
+# dependency into a build failure rather than a silent substitution. Regenerate with:
+#   python -m piptools compile --generate-hashes --strip-extras -o requirements.lock pyproject.toml
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
+
+# README.md is required because pyproject points `readme` at it.
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir .
+# --no-deps is load-bearing: without it pip re-resolves the dependency tree from
+# pyproject's ranges and the lockfile above becomes decorative.
+RUN pip install --no-cache-dir --no-deps .
 
 # The Garmin OAuth token lives here. In Azure this path is an Azure Files mount, so
 # the refreshed token survives the container scaling to zero; locally it is just a

@@ -36,15 +36,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
 import secrets
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio.to_thread
 import jwt
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
@@ -66,6 +69,34 @@ CLIENT_REGISTRATION_TTL_SECONDS = 90 * 24 * 3600
 # a stranger can grow it until the container is OOM-killed.
 MAX_PENDING_AUTHS = 256
 PENDING_AUTH_TTL_SECONDS = 300
+
+# Unlike _pending, neither of these can be grown without a credential: a code needs a
+# completed Entra sign-in by an allowlisted user, and a spent-jti entry needs a validly
+# signed refresh token. The ceilings are defence in depth, not a live exposure.
+MAX_ISSUED_CODES = 64
+MAX_SPENT_REFRESH_JTIS = 4096
+
+# Both unauthenticated POST bodies are buffered before we can inspect them, so the cap
+# has to come first. 16 KiB is far above any real registration or token request.
+MAX_REQUEST_BODY_BYTES = 16 * 1024
+
+# The only scope this server issues or accepts.
+DEFAULT_SCOPE = "mcp.access"
+SUPPORTED_SCOPES = frozenset({DEFAULT_SCOPE})
+
+
+def _normalize_scope(requested: Any) -> str:
+    """Narrow a requested scope to what we actually grant.
+
+    Narrowing rather than rejecting, per RFC 6749 §3.3: a client that asks for
+    `openid profile` alongside ours should get a working token carrying only what we
+    issue, not an error. Rejecting would break real clients and gain nothing, since the
+    grant is decided here either way.
+    """
+    if not isinstance(requested, str):
+        return DEFAULT_SCOPE
+    granted = [s for s in requested.split() if s in SUPPORTED_SCOPES]
+    return " ".join(granted) if granted else DEFAULT_SCOPE
 
 # Hosts we will hand an authorization code to. Registration is open by RFC 7591, so
 # without this an attacker can register their own redirect target, send the owner a
@@ -224,6 +255,9 @@ class Broker:
         # — either by an attacker or by a client that kept a copy. Either way the
         # session is no longer trustworthy.
         self._spent_refresh_jtis: dict[str, float] = {}
+        # Built on first sign-in and reused; guarded because the verify runs in a thread.
+        self._entra_jwks_client: Any = None
+        self._jwks_lock = threading.Lock()
 
     # ---------------------------------------------------------------- Entra URLs
     @property
@@ -393,7 +427,7 @@ class Broker:
             code_challenge_method=method,
             client_state=q.get("state", ""),
             resource=resource,
-            scope=q.get("scope", "mcp.access"),
+            scope=_normalize_scope(q.get("scope")),
         )
 
         # The whole point: `resource` stops here. Entra sees only OIDC scopes, so the
@@ -467,6 +501,9 @@ class Broker:
             )
 
         auth_code = secrets.token_urlsafe(32)
+        # Without this, _codes is only ever pruned by a later /authorize or /token, so an
+        # abandoned sign-in leaves an entry for the lifetime of the container.
+        self._sweep()
         self._codes[auth_code] = IssuedCode(
             client_id=pending.client_id,
             redirect_uri=pending.redirect_uri,
@@ -506,19 +543,29 @@ class Broker:
         if not id_token:
             raise RuntimeError("Entra returned no id_token")
 
-        signing_key = PyJWKClient(self._entra_jwks, timeout=10).get_signing_key_from_jwt(id_token)
-        return jwt.decode(
-            id_token,
-            signing_key.key,
-            algorithms=["RS256"],
-            audience=self.entra_client_id,
-            issuer=self._entra_issuer,
-            leeway=60,
-        )
+        # Reuse one client across sign-ins: constructing it per callback refetched
+        # Entra's entire key set every time. Both the lookup and the decode block, so
+        # they run in a thread rather than on the event loop.
+        with self._jwks_lock:
+            if self._entra_jwks_client is None:
+                self._entra_jwks_client = PyJWKClient(self._entra_jwks, cache_keys=True, timeout=10)
+            jwks_client = self._entra_jwks_client
+
+        def _verify() -> dict[str, Any]:
+            signing_key = jwks_client.get_signing_key_from_jwt(id_token)
+            return jwt.decode(
+                id_token,
+                signing_key.key,
+                algorithms=["RS256"],
+                audience=self.entra_client_id,
+                issuer=self._entra_issuer,
+                leeway=60,
+            )
+
+        return await anyio.to_thread.run_sync(_verify)
 
     # ---------------------------------------------------------------------- token
-    async def token(self, request: Request) -> Response:
-        form = await request.form()
+    def token(self, form: Any) -> Response:
         grant = form.get("grant_type")
         if grant == "authorization_code":
             return self._grant_authorization_code(form)
@@ -534,6 +581,24 @@ class Broker:
         if issued is None:
             return JSONResponse(
                 {"error": "invalid_grant", "error_description": "code unknown, used, or expired"},
+                status_code=400,
+            )
+        # RFC 6749 §4.1.3 requires client_id from a public client. The code is already
+        # bound to a redirect_uri and a PKCE challenge, so this is belt-and-braces —
+        # but the field was being stored and never read, which is how bindings rot.
+        presented = str(form.get("client_id", ""))
+        if not presented or not hmac.compare_digest(
+            presented.encode("utf-8", "surrogatepass"),
+            issued.client_id.encode("utf-8", "surrogatepass"),
+        ):
+            # Distinctive on purpose: if a real client ever omits client_id, this line
+            # is what makes a failed sign-in diagnosable from the container log alone.
+            logger.warning(
+                "token request rejected: client_id %s",
+                "mismatched" if presented else "absent",
+            )
+            return JSONResponse(
+                {"error": "invalid_client", "error_description": "client_id mismatch"},
                 status_code=400,
             )
         if str(form.get("redirect_uri", "")) != issued.redirect_uri:
@@ -574,7 +639,13 @@ class Broker:
 
         exp = claims.get("exp")
         self._spent_refresh_jtis[jti] = float(exp) if isinstance(exp, (int, float)) else time.time()
-        return self._token_response(oid, self.public_url, claims.get("scope", "mcp.access"))
+        # Carry the originally-requested resource forward so a refreshed token has the
+        # same audience as the one it replaces — re-validated, not simply trusted,
+        # because it has been outside our process since it was issued.
+        resource = claims.get("aud_resource")
+        if not _same_origin(resource, self.public_url):
+            resource = self.public_url
+        return self._token_response(oid, resource, _normalize_scope(claims.get("scope")))
 
     def _token_response(self, oid: str, resource: str, scope: str) -> Response:
         now = int(time.time())
@@ -599,6 +670,7 @@ class Broker:
                 "aud": self.public_url,
                 "sub": oid,
                 "scope": scope,
+                "aud_resource": resource,
                 "typ": "refresh",
                 # Identifies this token so redeeming it can retire it; without a jti a
                 # stateless refresh token is replayable for its whole lifetime.
@@ -646,6 +718,13 @@ class Broker:
             return None
         if claims.get("sub") not in self.allowed_oids:
             return None
+        # Symmetry with the same check on the direct-Entra path in oauth.py. The empty
+        # case is a deliberate allowance for tokens minted before scope was recorded;
+        # since we now only ever issue `mcp.access`, it is inert going forward and can
+        # be removed once no pre-existing token can still be valid (max 1 hour).
+        granted = set((claims.get("scope") or "").split())
+        if granted and DEFAULT_SCOPE not in granted:
+            return None
         return claims
 
     # -------------------------------------------------------------------- upkeep
@@ -665,11 +744,56 @@ class Broker:
         for code, issued in list(self._codes.items()):
             if now - issued.created_at > AUTH_CODE_TTL_SECONDS:
                 self._codes.pop(code, None)
+        if len(self._codes) > MAX_ISSUED_CODES:
+            oldest_codes = sorted(self._codes.items(), key=lambda kv: kv[1].created_at)
+            for code, _ in oldest_codes[: len(self._codes) - MAX_ISSUED_CODES]:
+                self._codes.pop(code, None)
+
         # A spent jti only needs remembering until the token it names would have
         # expired anyway; after that the signature check rejects it on its own.
         for jti, expires_at in list(self._spent_refresh_jtis.items()):
             if now > expires_at:
                 self._spent_refresh_jtis.pop(jti, None)
+        if len(self._spent_refresh_jtis) > MAX_SPENT_REFRESH_JTIS:
+            # Evict by *soonest expiry*, not by insertion order. Dropping a jti re-enables
+            # replay of that one refresh token until its own exp, so the only defensible
+            # choice is to discard the entries whose tokens were closest to expiring
+            # anyway — that keeps the residual replay window as small as eviction allows.
+            by_expiry = sorted(self._spent_refresh_jtis.items(), key=lambda kv: kv[1])
+            excess = len(self._spent_refresh_jtis) - MAX_SPENT_REFRESH_JTIS
+            for jti, _ in by_expiry[:excess]:
+                self._spent_refresh_jtis.pop(jti, None)
+
+
+async def _read_capped_body(request: Request) -> bytes | None:
+    """Read a request body, or None if it exceeds ``MAX_REQUEST_BODY_BYTES``.
+
+    Checks Content-Length before reading anything, then still counts while streaming —
+    the header is absent on a chunked request and is in any case just a claim.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_REQUEST_BODY_BYTES:
+                return None
+        except ValueError:
+            return None
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_REQUEST_BODY_BYTES:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _too_large() -> Response:
+    return JSONResponse(
+        {"error": "invalid_request", "error_description": "request body too large"},
+        status_code=413,
+    )
 
 
 async def dispatch(broker: Broker, path: str, scope: Any, receive: Any, send: Any) -> bool:
@@ -681,17 +805,32 @@ async def dispatch(broker: Broker, path: str, scope: Any, receive: Any, send: An
     if path == AS_METADATA_PATH:
         response: Response = JSONResponse(broker.metadata())
     elif path == REGISTER_PATH:
-        try:
-            body = json.loads(await request.body() or b"{}")
-        except json.JSONDecodeError:
-            body = {}
-        response = broker.register(body if isinstance(body, dict) else {})
+        raw = await _read_capped_body(request)
+        if raw is None:
+            response = _too_large()
+        else:
+            try:
+                body = json.loads(raw or b"{}")
+            except json.JSONDecodeError:
+                body = {}
+            response = broker.register(body if isinstance(body, dict) else {})
     elif path == AUTHORIZE_PATH:
         response = broker.authorize(request)
     elif path == CALLBACK_PATH:
         response = await broker.callback(request)
     else:
-        response = await broker.token(request)
+        raw = await _read_capped_body(request)
+        if raw is None:
+            response = _too_large()
+        else:
+            # Parsed here rather than via request.form(): form() buffers without a cap
+            # and pulls in multipart handling this endpoint has no use for.
+            form = dict(
+                urllib.parse.parse_qsl(
+                    raw.decode("utf-8", "replace"), keep_blank_values=True
+                )
+            )
+            response = broker.token(form)
 
     await response(scope, receive, send)
     return True

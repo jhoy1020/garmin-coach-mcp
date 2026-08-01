@@ -32,7 +32,15 @@ def main() -> int:
         return 1
 
     # Ensure the token directory exists so the post-login dump succeeds.
-    Path(TOKENSTORE).expanduser().mkdir(parents=True, exist_ok=True)
+    store = Path(TOKENSTORE).expanduser()
+    # mkdir's mode is masked by the umask and ignored entirely if the directory
+    # already exists, so set it explicitly afterwards. garminconnect >=0.3.5 does
+    # this too; doing it here means an older resolved version still lands private.
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        store.chmod(0o700)
+    except OSError:
+        pass  # no-op on Windows; POSIX is where the mode matters
 
     garmin = Garmin(email=email, password=password, prompt_mfa=_prompt_mfa)
     try:

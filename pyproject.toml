@@ -10,7 +10,10 @@ dependencies = [
     # crashed it on import while local dev, holding an older resolved version, kept
     # working. Revisit deliberately, not by dependency drift.
     "mcp>=1.2.0,<2.0",
-    "garminconnect>=0.2.19",
+    # Floor is 0.3.5, not 0.2.x: earlier releases wrote the cached Garmin token
+    # world-readable (GHSA-wjhr-76vg-2hvc). login.py sets the directory mode itself
+    # as well, but the token file itself is written by this library.
+    "garminconnect>=0.3.5,<0.4",
     # Only needed for the hosted (streamable-http) transport. `mcp` already pulls
     # both in, but the container depends on them directly so pin them explicitly.
     "starlette>=0.37",
@@ -19,9 +22,16 @@ dependencies = [
     # today, but an import inside a request handler fails at runtime rather than at
     # build time if that ever stops being true.
     "httpx>=0.27",
+    # Token validation blocks on Entra's JWKS endpoint, so it runs via
+    # anyio.to_thread rather than on the event loop. Same reasoning as httpx above.
+    "anyio>=4.0",
     # Validates Entra-issued access tokens in hosted mode.
     "PyJWT[crypto]>=2.8",
 ]
+
+[project.optional-dependencies]
+# `pip install -e ".[dev]"` to run the tests.
+dev = ["pytest>=8"]
 
 [project.scripts]
 garmin-coach-mcp = "garmin_coach_mcp.server:main"
@@ -33,3 +43,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/garmin_coach_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

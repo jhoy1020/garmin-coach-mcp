@@ -163,6 +163,20 @@ TREND_METRICS = {
 MAX_TREND_WEEKS = 26
 MAX_TREND_POINTS = 60
 
+# Same policy as the trend and history clamps above: these arguments come from the
+# model, and each one becomes a request against an unofficial API.
+MAX_ACTIVITY_LIMIT = 100
+MAX_WORKOUT_LIMIT = 100
+
+
+def clamp_limit(value: Any, maximum: int) -> int:
+    """Bound a model-supplied result count to [1, maximum]."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return min(max(1, number), maximum)
+
 
 def clamp_trend_window(weeks: int, sample_days: int) -> tuple[int, int]:
     """Bound a trend request to a sane number of Garmin calls.

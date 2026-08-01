@@ -111,11 +111,17 @@ class SecretGate:
         oauth_config: Any = None,
         broker: Any = None,
     ) -> None:
+        from . import ratelimit
+
         self.app = app
         self._secret = secret
         self._oauth = oauth_config
         self._broker = broker
         self._validator = None
+        # Two separate budgets: the broker endpoints are advertised and expected to be
+        # called, the Entra branch is neither and can reach out to the network.
+        self._broker_limiter = ratelimit.broker_limiter()
+        self._entra_limiter = ratelimit.entra_limiter()
         if oauth_config is not None:
             from .oauth import TokenValidator
 
@@ -141,13 +147,36 @@ class SecretGate:
             self._secret.encode("utf-8", "surrogatepass"),
         )
 
-    def _oauth_ok(self, token: str | None) -> bool:
+    def _entra_rate_ok(self, scope: Scope) -> bool:
+        """Whether this caller may spend an Entra validation right now.
+
+        Being over the limit deliberately produces the ordinary 404/401 from `_deny`
+        rather than a 429. A 429 would confirm to a scanner that it had found a live
+        endpoint worth probing — the same reasoning as the bare 404 documented at the
+        top of this module. On the broker paths the opposite applies and 429 is correct,
+        because those endpoints are published in our own discovery document.
+        """
+        from . import ratelimit
+
+        return self._entra_limiter.allow(ratelimit.client_key(scope))
+
+    async def _oauth_ok(self, token: str | None) -> bool:
+        """Validate an Entra-issued token, off the event loop.
+
+        ``TokenValidator.validate`` does blocking network I/O when it has to fetch
+        Entra's key set. Calling it inline would let one request stall every other
+        request on this replica, so it runs in a worker thread. The threadpool caps the
+        damage; it doesn't remove it, which is why the validator also has its own
+        timeout and refetch throttle.
+        """
         if self._validator is None or not token:
             return False
+        import anyio.to_thread
+
         from .oauth import TokenError
 
         try:
-            self._validator.validate(token)
+            await anyio.to_thread.run_sync(self._validator.validate, token)
             return True
         except TokenError:
             # Deliberately opaque to the caller: an invalid token and an unknown user
@@ -171,7 +200,18 @@ class SecretGate:
         # The broker's own OAuth endpoints are necessarily unauthenticated — they are
         # how a caller becomes authenticated in the first place.
         if self._broker is not None:
-            from . import oauth_broker
+            from . import oauth_broker, ratelimit
+
+            if path in oauth_broker.BROKER_PATHS:
+                if not self._broker_limiter.allow(ratelimit.client_key(scope)):
+                    # 429 is right here, unlike below: these endpoints are advertised in
+                    # our own discovery document, so there is no camouflage to protect.
+                    await JSONResponse(
+                        {"error": "slow_down", "error_description": "too many requests"},
+                        status_code=429,
+                        headers={"Retry-After": "1"},
+                    )(scope, receive, send)
+                    return
 
             if await oauth_broker.dispatch(self._broker, path, scope, receive, send):
                 return
@@ -187,17 +227,22 @@ class SecretGate:
         segment, remainder = _split_first_segment(path)
         bearer = _bearer_token(scope)
 
+        # Order here is load-bearing, not incidental. Every branch grants identical
+        # access, so precedence between them is invisible to a client — but only the
+        # last one can touch the network, and it is reachable by anyone who sends an
+        # Authorization header. Checking it last means the cheap local comparisons
+        # answer first and a stranger's bearer never displaces a real caller.
         if self._broker is not None and bearer and self._broker.validate_access_token(bearer):
-            remainder = path
-        elif self._oauth_ok(bearer):
-            remainder = path
-        elif self._matches(segment):
+            remainder = path                                    # local HMAC verify
+        elif self._matches(segment):                            # constant-time compare
             scope = dict(scope)
             scope["path"] = remainder
             scope["raw_path"] = remainder.encode("utf-8")
             scope["root_path"] = scope.get("root_path", "") + "/" + segment
-        elif self._matches(bearer):
+        elif self._matches(bearer):                             # constant-time compare
             remainder = path
+        elif bearer and self._entra_rate_ok(scope) and await self._oauth_ok(bearer):
+            remainder = path                                    # may hit Entra's JWKS
         else:
             await self._deny(scope, receive, send)
             return
@@ -298,7 +343,16 @@ def build_app(mcp: Any, secret: str = "", oauth_config: Any = None, broker: Any 
     return SecretGate(mcp.streamable_http_app(), secret, oauth_config, broker)
 
 
-def serve(mcp: Any, *, host: str, port: int, secret: str = "", oauth_config: Any = None, broker: Any = None) -> None:
+def serve(
+    mcp: Any,
+    *,
+    host: str,
+    port: int,
+    secret: str = "",
+    oauth_config: Any = None,
+    broker: Any = None,
+    access_log: bool = False,
+) -> None:
     """Run the gated app under uvicorn until the process is stopped."""
     import uvicorn
 
@@ -310,13 +364,11 @@ def serve(mcp: Any, *, host: str, port: int, secret: str = "", oauth_config: Any
         # request logging shows the real client rather than the ingress address.
         proxy_headers=True,
         forwarded_allow_ips="*",
-        # Off by default because the shared secret can travel in the request path,
-        # and the access log would write it to stdout — from where Container Apps
-        # ships it to Log Analytics in plaintext. Safe to enable once auth is bearer
-        # only, which is what GARMIN_COACH_ACCESS_LOG is for: without request logs
-        # there is no way to tell "the client never called us" from "we rejected it".
-        access_log=os.getenv("GARMIN_COACH_ACCESS_LOG", "").strip().lower()
-        in {"1", "true", "yes", "on"},
+        # Decided in config.py, which is the only place that can see this setting
+        # alongside the shared secret. uvicorn logs the full request line, so the two
+        # together would write a path-form secret into Log Analytics — config refuses
+        # that combination outright rather than leaving it to a comment.
+        access_log=access_log,
         # Don't advertise the stack in a "server:" header on every response.
         server_header=False,
     )

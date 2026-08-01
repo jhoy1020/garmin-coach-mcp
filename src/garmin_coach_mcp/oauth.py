@@ -38,6 +38,22 @@ _AUTHORITY_TEMPLATE = "https://login.microsoftonline.com/{tenant}/v2.0"
 # locks us out for hours.
 _JWKS_TTL_SECONDS = 3600
 
+# Everything below exists to stop an unauthenticated caller turning token validation
+# into a denial of service.
+#
+# The gate calls this before it knows anything about the caller, so `validate` runs on
+# whatever bearer string a stranger sends. PyJWKClient's `get_signing_key` refetches the
+# whole key set from Entra whenever a `kid` isn't in its cache — deliberately, so key
+# rotation recovers — and its default socket timeout is 30 seconds. On a single replica
+# with 0.25 vCPU that is a complete outage for the price of one HTTP request carrying a
+# made-up `kid`.
+#
+# Three separate limits, because each one alone still leaves a hole:
+_JWKS_TIMEOUT_SECONDS = 3.0     # a stall is bounded
+_JWKS_REFRESH_MIN_INTERVAL = 60.0  # ...and N distinct unknown kids cost one fetch, not N
+_UNKNOWN_KID_TTL = 300.0        # ...and a repeat of the same unknown kid costs nothing
+_MAX_UNKNOWN_KIDS = 256         # the negative cache is itself attacker-fed, so bound it
+
 
 class TokenError(Exception):
     """Raised when a presented token is missing, malformed, or not acceptable."""
@@ -75,6 +91,10 @@ class TokenValidator:
         self._lock = threading.Lock()
         self._jwks_client: Any = None
         self._jwks_fetched_at = 0.0
+        # kid -> when we first failed to find it. A stranger picks these values, so the
+        # dict is attacker-fed and has to be bounded like any other such structure.
+        self._unknown_kids: dict[str, float] = {}
+        self._last_refetch = 0.0
 
     def _client(self) -> Any:
         # PyJWKClient does its own per-key caching; the outer TTL exists so a rotated
@@ -84,25 +104,114 @@ class TokenValidator:
         with self._lock:
             expired = (time.monotonic() - self._jwks_fetched_at) > _JWKS_TTL_SECONDS
             if self._jwks_client is None or expired:
-                self._jwks_client = PyJWKClient(self._config.jwks_uri, cache_keys=True)
+                self._jwks_client = PyJWKClient(
+                    self._config.jwks_uri,
+                    cache_keys=True,
+                    # Without this pyjwt waits 30s on a hung endpoint, on the only replica.
+                    timeout=_JWKS_TIMEOUT_SECONDS,
+                    lifespan=_JWKS_TTL_SECONDS,
+                )
                 self._jwks_fetched_at = time.monotonic()
             return self._jwks_client
+
+    @staticmethod
+    def _kid_of(token: str) -> str | None:
+        """The token's `kid`, or None if the header isn't usable.
+
+        Pure local base64 parsing — no network. Doing this first is what lets a garbage
+        bearer be rejected without ever opening a socket.
+        """
+        import jwt
+
+        try:
+            header = jwt.get_unverified_header(token)
+        except Exception:  # noqa: BLE001 - malformed is the expected case here
+            return None
+        kid = header.get("kid")
+        return kid if isinstance(kid, str) and kid else None
+
+    def _refetch_allowed(self) -> bool:
+        """Whether we may go back to Entra for a key set we've already fetched.
+
+        Throttled globally rather than per-kid: the attack is a stream of *distinct*
+        unknown kids, and a per-kid limit would let each new one buy its own fetch.
+        """
+        with self._lock:
+            now = time.monotonic()
+            if now - self._last_refetch < _JWKS_REFRESH_MIN_INTERVAL:
+                return False
+            self._last_refetch = now
+            return True
+
+    def _note_unknown_kid(self, kid: str) -> None:
+        with self._lock:
+            now = time.monotonic()
+            for stale, seen_at in list(self._unknown_kids.items()):
+                if now - seen_at > _UNKNOWN_KID_TTL:
+                    self._unknown_kids.pop(stale, None)
+            self._unknown_kids[kid] = now
+            if len(self._unknown_kids) > _MAX_UNKNOWN_KIDS:
+                oldest = sorted(self._unknown_kids.items(), key=lambda kv: kv[1])
+                for stale, _ in oldest[: len(self._unknown_kids) - _MAX_UNKNOWN_KIDS]:
+                    self._unknown_kids.pop(stale, None)
+
+    def _is_known_bad_kid(self, kid: str) -> bool:
+        with self._lock:
+            seen_at = self._unknown_kids.get(kid)
+            if seen_at is None:
+                return False
+            if time.monotonic() - seen_at > _UNKNOWN_KID_TTL:
+                self._unknown_kids.pop(kid, None)
+                return False
+            return True
+
+    def _resolve_signing_key(self, token: str) -> Any:
+        """Find the key for this token, refetching at most once and only if allowed."""
+        kid = self._kid_of(token)
+        if kid is None:
+            # Not a JWT we could act on. Cheapest possible rejection.
+            raise TokenError("malformed token header")
+        if self._is_known_bad_kid(kid):
+            raise TokenError("unknown signing key")
+
+        client = self._client()
+        try:
+            signing_key = client.match_kid(client.get_signing_keys(), kid)
+        except Exception as exc:  # noqa: BLE001 - network or malformed key set
+            raise TokenError(f"could not resolve signing key: {exc}") from exc
+        if signing_key is not None:
+            return signing_key
+
+        # Cache miss. This is the branch a rotated key legitimately needs, and also the
+        # branch an attacker is trying to reach — hence the throttle rather than a
+        # refusal, so rotation still recovers on its own.
+        if not self._refetch_allowed():
+            self._note_unknown_kid(kid)
+            raise TokenError("unknown signing key")
+        try:
+            signing_key = client.match_kid(client.get_signing_keys(refresh=True), kid)
+        except Exception as exc:  # noqa: BLE001
+            raise TokenError(f"could not resolve signing key: {exc}") from exc
+        if signing_key is None:
+            self._note_unknown_kid(kid)
+            raise TokenError("unknown signing key")
+        return signing_key
 
     def validate(self, token: str) -> dict[str, Any]:
         """Return the token's claims, or raise TokenError.
 
         Never returns partial success: a token that fails any check is indistinguishable
         from no token at all as far as callers are concerned.
+
+        Blocking. Callers on an event loop must run this in a thread — see
+        ``http_app.SecretGate._oauth_ok``.
         """
         import jwt
 
         if not token:
             raise TokenError("no token presented")
 
-        try:
-            signing_key = self._client().get_signing_key_from_jwt(token)
-        except Exception as exc:  # noqa: BLE001 - includes network and key-not-found
-            raise TokenError(f"could not resolve signing key: {exc}") from exc
+        signing_key = self._resolve_signing_key(token)
 
         try:
             claims = jwt.decode(
