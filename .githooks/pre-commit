@@ -1,3 +1,25 @@
 #!/bin/sh
-# Enable with: git config core.hooksPath .githooks
-python scripts/check_secrets.py || exit 1
+# Refuse to let credentials or personal data reach a commit.
+#
+# Enabled by: python scripts/install_hooks.py   (or git config core.hooksPath .githooks)
+#
+# Interpreter resolution matters here: a bare `python` is the Microsoft Store stub on a
+# stock Windows install and may not exist at all in a venv-only setup, and a hook that
+# cannot start is a hook that silently protects nothing.
+set -e
+root="$(git rev-parse --show-toplevel)"
+
+for candidate in \
+    "$root/.venv/Scripts/python.exe" \
+    "$root/.venv/bin/python" \
+    python3 \
+    python
+do
+    if command -v "$candidate" >/dev/null 2>&1 || [ -x "$candidate" ]; then
+        exec "$candidate" "$root/scripts/check_secrets.py"
+    fi
+done
+
+echo "pre-commit: no Python interpreter found; cannot scan for secrets." >&2
+echo "Install Python or run: git config --unset core.hooksPath" >&2
+exit 1
