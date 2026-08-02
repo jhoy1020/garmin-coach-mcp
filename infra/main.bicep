@@ -53,6 +53,15 @@ param brokerSecret string = ''
 @description('Log every request line (diagnostics).')
 param accessLog bool = false
 
+@description('''
+IANA timezone the container treats as "today", e.g. Europe/London.
+
+Defaults to UTC. Set GARMIN_COACH_TIMEZONE in the azd environment — scripts/deploy.py
+pre-fills it from the machine you deploy from. Left at UTC, tools that default to the
+current date answer for the wrong day from late afternoon onward and return nothing.
+''')
+param timeZone string = 'UTC'
+
 var tags = { 'azd-env-name': environmentName }
 var resourceToken = uniqueString(subscription().id, environmentName, location)
 
@@ -128,6 +137,7 @@ module server './modules/container-app.bicep' = {
     entraClientSecret: entraClientSecret
     brokerSecret: brokerSecret
     accessLog: accessLog
+    timeZone: timeZone
   }
 }
 

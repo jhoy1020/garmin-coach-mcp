@@ -42,8 +42,17 @@ param brokerSecret string = ''
 @description('Log every request line. Only enable when no secret travels in the URL path.')
 param accessLog bool = false
 
-@description('IANA timezone the server should treat as "today". Tools that default to the current date answer for the wrong day if this is left at UTC.')
-param timeZone string = 'America/Los_Angeles'
+@description('''
+IANA timezone for the container, e.g. Europe/London.
+
+Defaults to UTC — wrong for nobody in particular, rather than right for one person.
+Set GARMIN_COACH_TIMEZONE in the azd environment to your own zone; scripts/deploy.py
+pre-fills it from the machine you deploy from.
+
+This matters more than it looks: containers run UTC, so a tool asking Garmin about
+"today" resolves to tomorrow's date from late afternoon onward and comes back empty.
+''')
+param timeZone string = 'UTC'
 
 @description('Placeholder image used on first provision. azd deploy replaces it with the built image from ACR.')
 param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'

@@ -31,6 +31,9 @@
     },
     "accessLog": {
       "value": "${GARMIN_COACH_ACCESS_LOG=false}"
+    },
+    "timeZone": {
+      "value": "${GARMIN_COACH_TIMEZONE=UTC}"
     }
   }
 }
