@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path as pathlib_Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
@@ -148,6 +149,10 @@ def test_regions_only_flagged_inside_commands() -> None:
 def test_fqdns_and_guids() -> None:
     assert _hits("Container Apps FQDN", "ca-server-abc.happygrass-1234.<region>.azurecontainerapps.io")
     assert not _hits("Container Apps FQDN", "<app>.<region>.azurecontainerapps.io")
+    # A GUID-shaped fixture, not a real identifier from anyone's tenant. This file is
+    # necessarily on the scanner's ALLOWLIST, so nothing here is checked — which makes
+    # it the one place a real value could hide. test_no_live_azd_values_in_fixtures
+    # below exists because that nearly happened.
     assert _hits("bare GUID", "abcdef12-3456-7890-abcd-ef1234567890")
     assert not _hits("bare GUID", "<your-subscription-id>")
     # The all-zeros default-access role and the well-known AcrPull id are legitimate.
@@ -167,6 +172,48 @@ def test_the_pragma_is_honoured() -> None:
 
 
 # ------------------------------------------------------------------ the real repo
+def test_no_live_azd_values_in_fixtures() -> None:
+    """The allowlisted files must not contain values from a real deployment.
+
+    Files on `ALLOWLIST` are exempt from every pattern — they have to be, since their
+    whole purpose is to contain example credentials. That exemption is also the one
+    place a real value can sit undetected, and it caught exactly that: a real Azure
+    subscription id was used as the fixture for the bare-GUID test.
+
+    So the allowlist is checked a different way: against the actual azd environment.
+    Skips when there is no deployment to compare with.
+    """
+    import subprocess as _sp
+
+    repo = pathlib_Path(__file__).resolve().parents[1]
+    azure_dir = repo / ".azure"
+    if not azure_dir.exists():
+        return  # nothing deployed from this checkout; nothing to compare against
+
+    live: set[str] = set()
+    for env_file in azure_dir.rglob(".env"):
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            _, _, value = line.partition("=")
+            value = value.strip().strip('"')
+            # Long enough to be an identifier or a credential, not a flag like "true".
+            if len(value) >= 16:
+                live.add(value)
+    if not live:
+        return
+
+    offenders = []
+    for rel in sorted(check_secrets.ALLOWLIST):
+        path = repo / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for value in live:
+            if value in text:
+                offenders.append(f"{rel} contains a live value ending ...{value[-4:]}")
+
+    assert not offenders, "real deployment values in allowlisted files:\n  " + "\n  ".join(offenders)
+
+
 def test_the_repository_itself_is_clean() -> None:
     """Guards the scrub against regression, and the allowlist against drift."""
     repo = os.path.join(os.path.dirname(__file__), "..")
