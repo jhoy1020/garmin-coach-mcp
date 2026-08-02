@@ -133,21 +133,21 @@ def test_home_directory_placeholders_are_not_flagged() -> None:
 
 
 def test_checkout_paths_and_resource_groups() -> None:
-    assert _hits("absolute path into a checkout", r"<repo>\.venv")
-    assert _hits("resource group name", "-g rg-<environment-name>")
+    assert _hits("absolute path into a checkout", r"D:\src\garmin-coach-mcp\.venv")
+    assert _hits("resource group name", "-g rg-example-app")
     assert not _hits("resource group name", "-g rg-<environment-name>")
     assert not _hits("resource group name", "-g rg-$(azd env get-value X)")
 
 
 def test_regions_only_flagged_inside_commands() -> None:
-    assert _hits("Azure region in a command", "azd env new x --location <azure-region>")
+    assert _hits("Azure region in a command", "azd env new x --location northeurope")
     assert not _hits("Azure region in a command", "--location <azure-region>")
     # Prose mentioning a region is fine; only a command baking one in is not.
-    assert not _hits("Azure region in a command", "deployed to <azure-region> in this example")
+    assert not _hits("Azure region in a command", "deployed to northeurope in this example")
 
 
 def test_fqdns_and_guids() -> None:
-    assert _hits("Container Apps FQDN", "ca-server-abc.happygrass-1234.<region>.azurecontainerapps.io")
+    assert _hits("Container Apps FQDN", "ca-server-abc.happygrass-1234.northeurope.azurecontainerapps.io")
     assert not _hits("Container Apps FQDN", "<app>.<region>.azurecontainerapps.io")
     # A GUID-shaped fixture, not a real identifier from anyone's tenant. This file is
     # necessarily on the scanner's ALLOWLIST, so nothing here is checked — which makes
@@ -163,7 +163,7 @@ def test_fqdns_and_guids() -> None:
 def test_emails_and_expiry_dates() -> None:
     assert _hits("email address", "signed in as alice@contoso.com")
     assert not _hits("email address", "signed in as you@example.com")
-    assert _hits("hardcoded credential expiry", "The client secret expires <date>.")
+    assert _hits("hardcoded credential expiry", "The client secret expires 2099-12-31.")
 
 
 def test_the_pragma_is_honoured() -> None:
