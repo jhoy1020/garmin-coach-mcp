@@ -66,7 +66,24 @@ def _graph(method: str, url: str, body: dict | None = None):
     return run_json(cmd)
 
 
-def find_or_create_app(display_name: str) -> dict:
+def find_or_create_app(display_name: str, client_id: str = "") -> dict:
+    # The azd environment's ENTRA_CLIENT_ID is the authority on which app this
+    # deployment uses. Looking up by display name alone once created a second,
+    # secret-less app because the existing one had been named differently, and then
+    # pointed the server at it — breaking sign-in on a routine redeploy.
+    if client_id:
+        step(f"Application registration: {client_id} (from ENTRA_CLIENT_ID)")
+        app = run_json(["az", "ad", "app", "show", "--id", client_id, "-o", "json"])
+        if not app:
+            die(
+                f"ENTRA_CLIENT_ID names an app that could not be read ({client_id}). "
+                "Check `az login` is on the right tenant. Refusing to create a new one, "
+                "since that would silently change which app signs users in; clear "
+                "ENTRA_CLIENT_ID in the azd environment if a new app is really wanted."
+            )
+        skip(f"reusing existing app {app['appId']}")
+        return app
+
     step(f"Application registration: {display_name!r}")
     apps = run_json(
         ["az", "ad", "app", "list", "--display-name", display_name, "-o", "json"]
@@ -265,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         redirect_uri = f"{base}/oauth/callback"
 
-    app = find_or_create_app(args.name)
+    app = find_or_create_app(args.name, azd_env_get("ENTRA_CLIENT_ID"))
     ensure_identifier_uri(app)
     ensure_scope(app)
     ensure_redirect_uri(app, redirect_uri)
