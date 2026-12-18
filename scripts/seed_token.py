@@ -30,6 +30,7 @@ from _common import (  # noqa: E402
     CommandError,
     azd_env_values,
     die,
+    garmin_token_works,
     ok,
     skip,
     require_tools,
@@ -125,6 +126,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     files = sorted(f for f in source.iterdir() if f.is_file())
     ok(f"{len(files)} file(s) in {source}")
+    # Uploading a dead token is worse than uploading nothing: it is what kept the server
+    # logged out after a "successful" re-seed. Check it can actually reach Garmin.
+    works = garmin_token_works(source)
+    if works is False and not args.force:
+        die(
+            "this token no longer works with Garmin. Log in again with "
+            "`python scripts/setup_local.py --force-login`, then re-run this."
+        )
+    if works is None:
+        warn("couldn't test the token (no .venv); uploading it untested")
+    elif works:
+        ok("token works with Garmin")
 
     values = azd_env_values()
     account = str(values.get("GARMIN_TOKEN_STORAGE_ACCOUNT", ""))

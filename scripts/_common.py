@@ -50,6 +50,40 @@ def venv_script(name: str) -> Path:
     return venv_dir() / "bin" / name
 
 
+# Runs inside the venv, because garminconnect is not stdlib. Prints exactly "ok" when
+# the stored token logs in *and* a real API call succeeds: login() alone can succeed
+# on a token that the next request rejects.
+_TOKEN_CHECK = (
+    "import sys\n"
+    "from garminconnect import Garmin\n"
+    "g = Garmin()\n"
+    "g.login(sys.argv[1])\n"
+    "g.get_full_name()\n"
+    "print('ok')\n"
+)
+
+
+def garmin_token_works(tokens: Path) -> bool | None:
+    """True if the token at ``tokens`` works, False if it doesn't, None if unknowable.
+
+    A file existing is not a token working. setup_local.py used to skip the login
+    whenever the directory was non-empty, so an expired token was kept, uploaded by
+    seed_token.py, and the server stayed logged out while every script reported success.
+    None means the venv isn't there to ask, so callers must not read it as "fine".
+    """
+    python = venv_python()
+    if not python.exists():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(python), "-c", _TOKEN_CHECK, str(tokens)],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode == 0 and proc.stdout.strip().endswith("ok")
+
+
 def token_dir() -> Path:
     """Where garminconnect caches the Garmin OAuth token."""
     override = os.getenv("GARMINTOKENS")

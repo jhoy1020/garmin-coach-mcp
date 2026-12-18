@@ -119,6 +119,84 @@ def test_unreadable_client_id_refuses_rather_than_creating() -> None:
     assert not created
 
 
+# ------------------------------------------------- an existing token is not a working one
+import _common  # noqa: E402
+import setup_local  # noqa: E402
+
+
+def _with_fake_venv(tmp: str, script_body: str):
+    """Point venv_python at a stand-in interpreter that behaves like the token check."""
+    import stat
+    from pathlib import Path
+
+    fake = Path(tmp) / "fake-python"
+    fake.write_text(f"#!/bin/sh\n{script_body}\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return fake
+
+
+def _token_check_with(script_body: str):
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = _with_fake_venv(tmp, script_body)
+        original = _common.venv_python
+        _common.venv_python = lambda: fake
+        try:
+            return _common.garmin_token_works(Path(tmp))
+        finally:
+            _common.venv_python = original
+
+
+def test_token_check_reports_a_working_token() -> None:
+    if os.name == "nt":
+        return
+    assert _token_check_with("echo ok") is True
+
+
+def test_token_check_reports_a_dead_token() -> None:
+    if os.name == "nt":
+        return
+    assert _token_check_with("echo 'GarminConnectAuthenticationError' >&2; exit 1") is False
+
+
+def test_token_check_without_a_venv_is_unknown_not_fine() -> None:
+    from pathlib import Path
+
+    original = _common.venv_python
+    _common.venv_python = lambda: Path("/nonexistent/python")
+    try:
+        assert _common.garmin_token_works(Path(".")) is None
+    finally:
+        _common.venv_python = original
+
+
+def test_setup_logs_in_again_when_the_existing_token_is_dead() -> None:
+    """The incident: a dead token file made setup skip the login and report success."""
+    import tempfile
+    from pathlib import Path
+
+    ran = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tokens = Path(tmp)
+        (tokens / "garmin_tokens.json").write_text("{}")
+        login = tokens / "garmin-coach-login"
+        login.write_text("")
+        saved = (setup_local.token_dir, setup_local.garmin_token_works,
+                 setup_local.venv_script, setup_local.run)
+        setup_local.token_dir = lambda: tokens
+        setup_local.garmin_token_works = lambda _: False
+        setup_local.venv_script = lambda _: login
+        setup_local.run = lambda cmd, **_: ran.append(cmd) or ""
+        try:
+            setup_local.garmin_login(skip_login=False)
+        finally:
+            (setup_local.token_dir, setup_local.garmin_token_works,
+             setup_local.venv_script, setup_local.run) = saved
+    assert ran, "a dead token must trigger a fresh login"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
