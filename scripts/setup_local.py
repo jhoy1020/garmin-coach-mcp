@@ -32,6 +32,7 @@ from _common import (  # noqa: E402
     CommandError,
     confirm,
     die,
+    garmin_token_works,
     have_tool,
     ok,
     repo_root,
@@ -78,9 +79,15 @@ def garmin_login(skip_login: bool) -> None:
     step("Garmin login")
     tokens = token_dir()
     if tokens.exists() and any(tokens.iterdir()):
-        skip(f"a Garmin token already exists at {tokens}")
-        print("     (re-run `python scripts/setup_local.py --force-login` if it expired)")
-        return
+        works = garmin_token_works(tokens)
+        if works:
+            skip(f"the Garmin token at {tokens} still works")
+            return
+        if works is None:
+            skip(f"a Garmin token exists at {tokens}, but it couldn't be tested")
+            print("     (re-run `python scripts/setup_local.py --force-login` if it expired)")
+            return
+        warn(f"the Garmin token at {tokens} no longer works; logging in again")
     if skip_login:
         warn("skipped; tools will return garmin_not_authenticated until you log in")
         return

@@ -183,7 +183,10 @@ def phase3(args) -> None:
              "scripts/seed_token.py")
     else:
         try:
-            seed_token.main([])
+            # Only ever seeds an empty share. A redeploy used to upload whatever token
+            # was on the laptop, which overwrote the server's live, self-refreshed token
+            # with an expired one. Replacing a token is seed_token.py's job, on purpose.
+            seed_token.main(["--only-if-empty"])
         except SystemExit as exc:
             if exc.code:
                 warn("seeding did not complete; run scripts/seed_token.py yourself")
