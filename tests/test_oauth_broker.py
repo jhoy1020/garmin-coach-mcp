@@ -229,11 +229,92 @@ def test_refresh_token_is_single_use() -> None:
     rotated = json.loads(first.body)["refresh_token"]
     assert rotated != refresh, "each redemption must mint a new refresh token"
 
+    # Past the retry grace, a second presentation is a replay.
+    jti = jwt.decode(refresh, options={"verify_signature": False})["jti"]
+    redeemed_at, body = broker._recent_refresh_grants[jti]
+    broker._recent_refresh_grants[jti] = (
+        redeemed_at - oauth_broker.REFRESH_REUSE_GRACE_SECONDS - 1, body
+    )
     replay = broker._grant_refresh(_Form(refresh_token=refresh))
     assert replay.status_code == 400
 
     # The rotated token still works, so a legitimate client isn't locked out.
     assert broker._grant_refresh(_Form(refresh_token=rotated)).status_code == 200
+
+
+def test_refresh_retried_within_grace_returns_the_same_pair() -> None:
+    """A client whose refresh answer was lost retries with the token it still holds.
+
+    Strict single-use turned that into a forced sign-in. Within the grace window the
+    retry must get the *identical* answer — not a second, independent chain.
+    """
+    import json
+
+    broker = _broker()
+    refresh = _issue_pair(broker)["refresh_token"]
+
+    first = broker._grant_refresh(_Form(refresh_token=refresh))
+    retry = broker._grant_refresh(_Form(refresh_token=refresh))
+    assert first.status_code == 200
+    assert retry.status_code == 200
+    assert json.loads(retry.body) == json.loads(first.body)
+    assert retry.headers.get("cache-control") == "no-store"
+
+    # The pair handed out on the retry is a working one.
+    rotated = json.loads(retry.body)["refresh_token"]
+    assert broker._grant_refresh(_Form(refresh_token=rotated)).status_code == 200
+
+
+def test_refresh_reuse_after_grace_is_still_a_replay() -> None:
+    broker = _broker()
+    refresh = _issue_pair(broker)["refresh_token"]
+    assert broker._grant_refresh(_Form(refresh_token=refresh)).status_code == 200
+
+    jti = jwt.decode(refresh, options={"verify_signature": False})["jti"]
+    redeemed_at, body = broker._recent_refresh_grants[jti]
+    broker._recent_refresh_grants[jti] = (
+        redeemed_at - oauth_broker.REFRESH_REUSE_GRACE_SECONDS - 1, body
+    )
+    assert broker._grant_refresh(_Form(refresh_token=refresh)).status_code == 400
+
+
+def test_refresh_retry_does_not_outlive_a_revocation() -> None:
+    broker = _broker()
+    refresh = _issue_pair(broker)["refresh_token"]
+    assert broker._grant_refresh(_Form(refresh_token=refresh)).status_code == 200
+    broker.allowed_oids = frozenset()
+    assert broker._grant_refresh(_Form(refresh_token=refresh)).status_code == 400
+
+
+def test_recent_refresh_answers_are_swept_after_grace() -> None:
+    """They hold live tokens; keeping them past the window would serve no retry."""
+    broker = _broker()
+    now = time.time()
+    broker._spent_refresh_jtis["stale"] = now + 3600
+    broker._spent_refresh_jtis["fresh"] = now + 3600
+    broker._recent_refresh_grants["stale"] = (
+        now - oauth_broker.REFRESH_REUSE_GRACE_SECONDS - 1, b"{}"
+    )
+    broker._recent_refresh_grants["fresh"] = (now, b"{}")
+    broker._sweep()
+    assert "stale" not in broker._recent_refresh_grants
+    assert "fresh" in broker._recent_refresh_grants
+
+
+def test_refresh_window_slides_and_outlasts_a_week() -> None:
+    """Each refresh restarts the idle window; a week away must not force a sign-in."""
+    broker = _broker()
+    assert oauth_broker.REFRESH_TOKEN_TTL_SECONDS >= 30 * 24 * 3600
+    refresh = _issue_pair(broker)["refresh_token"]
+    claims = jwt.decode(refresh, options={"verify_signature": False})
+    assert claims["exp"] - claims["iat"] == oauth_broker.REFRESH_TOKEN_TTL_SECONDS
+
+    import json
+
+    rotated = json.loads(broker._grant_refresh(_Form(refresh_token=refresh)).body)["refresh_token"]
+    rotated_claims = jwt.decode(rotated, options={"verify_signature": False})
+    assert rotated_claims["exp"] >= claims["exp"], "a refresh must not shorten the window"
+    assert rotated_claims["exp"] - rotated_claims["iat"] == oauth_broker.REFRESH_TOKEN_TTL_SECONDS
 
 
 def test_refresh_rejects_a_revoked_user() -> None:

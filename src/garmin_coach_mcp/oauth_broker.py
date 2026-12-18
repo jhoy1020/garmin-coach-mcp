@@ -57,9 +57,23 @@ logger = logging.getLogger(__name__)
 # Short enough that a stolen code is near-useless, long enough for a browser redirect.
 AUTH_CODE_TTL_SECONDS = 60
 ACCESS_TOKEN_TTL_SECONDS = 3600
-# Refresh tokens rotate on every use, so this only bounds how long an *idle* session
-# stays resumable. A week is plenty for that and keeps a stolen token short-lived.
-REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 3600
+# Refresh tokens rotate on every use and each new one gets a fresh expiry, so this is a
+# sliding *idle* window, not a cap on the session: a client that refreshes at least
+# once per window stays signed in indefinitely. It was a week, and a week away from the
+# connector meant signing in again — the whole point of hosting this is that an AI
+# workflow can call it without a person present. Sixty days covers a holiday. A stolen
+# token is still bounded: the allowlist is re-checked on every refresh, rotating
+# GARMIN_COACH_BROKER_SECRET revokes everything at once, and rotation means a thief and
+# the real client race each other on the same chain, which the replay check notices.
+REFRESH_TOKEN_TTL_SECONDS = 60 * 24 * 3600
+# Rotation's weak spot is a client that sends the refresh, never receives the answer
+# (network drop, container cold start timing it out, two tabs refreshing at once), and
+# retries with the token it still has. Strict single-use turns that into a forced
+# sign-in. Within this window we treat a re-presentation as a retry and replay the
+# *same* answer instead of minting a second chain, so a retry can't fork the session
+# and an attacker who got the old token gains nothing they couldn't get from the
+# response itself. Short, because the honest case is seconds, not minutes.
+REFRESH_REUSE_GRACE_SECONDS = 60
 # A registration is a durable credential; expire it so an abandoned one can't be
 # revived months later.
 CLIENT_REGISTRATION_TTL_SECONDS = 90 * 24 * 3600
@@ -255,6 +269,10 @@ class Broker:
         # — either by an attacker or by a client that kept a copy. Either way the
         # session is no longer trustworthy.
         self._spent_refresh_jtis: dict[str, float] = {}
+        # The answer we gave for each recently redeemed refresh token, kept only for
+        # REFRESH_REUSE_GRACE_SECONDS so a retried refresh gets the same token pair.
+        # A subset of _spent_refresh_jtis, so it is bounded by the same ceiling.
+        self._recent_refresh_grants: dict[str, tuple[float, bytes]] = {}
         # Built on first sign-in and reused; guarded because the verify runs in a thread.
         self._entra_jwks_client: Any = None
         self._jwks_lock = threading.Lock()
@@ -629,13 +647,24 @@ class Broker:
         jti = claims.get("jti")
         if not isinstance(jti, str) or not jti:
             return JSONResponse({"error": "invalid_grant", "error_description": "refresh token rejected"}, status_code=400)
-        if jti in self._spent_refresh_jtis:
-            logger.warning("refresh token replay detected for sub %r", claims.get("sub"))
-            return JSONResponse({"error": "invalid_grant", "error_description": "refresh token already used"}, status_code=400)
         # Re-check the allowlist on refresh so revoking access doesn't wait an hour.
+        # Before the replay branch, so a retry can't outlive a revocation either.
         oid = claims.get("sub", "")
         if oid not in self.allowed_oids:
             return JSONResponse({"error": "invalid_grant", "error_description": "user no longer permitted"}, status_code=400)
+        if jti in self._spent_refresh_jtis:
+            recent = self._recent_refresh_grants.get(jti)
+            if recent is not None and time.time() - recent[0] <= REFRESH_REUSE_GRACE_SECONDS:
+                # A retry of a refresh whose answer was lost. Same body, not a new
+                # pair: a second chain would let one leaked token fork the session.
+                logger.info("refresh token re-presented within grace; replaying prior response")
+                return Response(
+                    recent[1],
+                    media_type="application/json",
+                    headers={"Cache-Control": "no-store"},
+                )
+            logger.warning("refresh token replay detected for sub %r", claims.get("sub"))
+            return JSONResponse({"error": "invalid_grant", "error_description": "refresh token already used"}, status_code=400)
 
         exp = claims.get("exp")
         self._spent_refresh_jtis[jti] = float(exp) if isinstance(exp, (int, float)) else time.time()
@@ -645,7 +674,9 @@ class Broker:
         resource = claims.get("aud_resource")
         if not _same_origin(resource, self.public_url):
             resource = self.public_url
-        return self._token_response(oid, resource, _normalize_scope(claims.get("scope")))
+        response = self._token_response(oid, resource, _normalize_scope(claims.get("scope")))
+        self._recent_refresh_grants[jti] = (time.time(), bytes(response.body))
+        return response
 
     def _token_response(self, oid: str, resource: str, scope: str) -> Response:
         now = int(time.time())
@@ -754,6 +785,11 @@ class Broker:
         for jti, expires_at in list(self._spent_refresh_jtis.items()):
             if now > expires_at:
                 self._spent_refresh_jtis.pop(jti, None)
+        # These hold live tokens, so drop them the moment the grace window closes
+        # rather than waiting for the spent entry itself to age out.
+        for jti, (redeemed_at, _) in list(self._recent_refresh_grants.items()):
+            if now - redeemed_at > REFRESH_REUSE_GRACE_SECONDS or jti not in self._spent_refresh_jtis:
+                self._recent_refresh_grants.pop(jti, None)
         if len(self._spent_refresh_jtis) > MAX_SPENT_REFRESH_JTIS:
             # Evict by *soonest expiry*, not by insertion order. Dropping a jti re-enables
             # replay of that one refresh token until its own exp, so the only defensible
@@ -763,6 +799,7 @@ class Broker:
             excess = len(self._spent_refresh_jtis) - MAX_SPENT_REFRESH_JTIS
             for jti, _ in by_expiry[:excess]:
                 self._spent_refresh_jtis.pop(jti, None)
+                self._recent_refresh_grants.pop(jti, None)
 
 
 async def _read_capped_body(request: Request) -> bytes | None:

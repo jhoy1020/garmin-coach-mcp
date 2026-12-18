@@ -149,6 +149,11 @@ when that happens.
   means rate-limit state and the spent-refresh-token set are per-process and reset on
   restart — so refresh-token replay is detected only within one container's lifetime.
   Raising `maxReplicas` above 1 would require a shared store for both.
+- **Long-lived, sliding refresh tokens with a retry grace.** A refresh token lives 60
+  days from its *last* use, so a connector in regular use never asks to sign in again.
+  A token re-presented within 60 seconds of being redeemed gets the same answer back
+  rather than `invalid_grant`, because a lost response followed by a retry was the
+  commonest way rotation forced a sign-in. After the grace it is treated as a replay.
 - **HS256 for broker tokens.** This server is both the issuer and the only verifier, so
   a shared signing secret has fewer failure modes than distributing a public key.
 - **Ingress is open to the internet.** An IP allowlist was tried and broke the
